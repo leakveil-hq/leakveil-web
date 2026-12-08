@@ -1,0 +1,1585 @@
+/**
+ * LeakVeil Web - DOM behavior tests.
+ * Loads the real content.js into a jsdom page with a stubbed `chrome` API and
+ * exercises scanning, all four mask modes, mutation pickup, panic, settings
+ * changes, click-blur memory and shadow DOM.
+ *
+ * Needs the dev-only dependency jsdom:  npm install jsdom
+ * Run:  node tests/dom.test.mjs
+ */
+import { readFileSync } from "node:fs";
+import { JSDOM, VirtualConsole } from "jsdom";
+
+const src = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+const SETTINGS_KEY = "leakveil:settings";
+const CLICKBLUR_KEY = "leakveil:clickblur";
+const SK_LIVE_PREFIX = ["sk", "live", ""].join("_");
+const FAKE_STRIPE_KEY = ["sk", "live", "4eC39HqLyjWDarjtT1zdp7dc"].join("_");
+const FAKE_STRIPE_SPA_KEY = ["sk", "live", "SPATEST1122334455667788"].join("_");
+const FAKE_RSA_PEM = [
+    `${"-".repeat(5)}BEGIN RSA ${["PRIVATE", "KEY"].join(" ")}${"-".repeat(5)}`,
+    "MIIEpAIBAAKCAQEA7",
+    `${"-".repeat(5)}END RSA ${["PRIVATE", "KEY"].join(" ")}${"-".repeat(5)}`,
+].join("\n");
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+function check(name, cond) {
+    if (cond) { passed++; }
+    else { failed++; failures.push(name); console.error(`FAIL: ${name}`); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TRUSTED_SYM = Symbol("leakveil-test-trusted");
+function trusted(ev) {
+    ev[TRUSTED_SYM] = true;
+    return ev;
+}
+
+function profile(over = {}) {
+    return {
+        name: "T", enabled: true, mode: "blur",
+        patterns: { apiKey: true, email: true, phone: true, ip: true, card: true },
+        customWords: [], ...over,
+    };
+}
+function settingsOf(p) {
+    return { version: 1, activeProfileId: "default", profiles: { default: p } };
+}
+
+function makePage(html, { url = "https://example.test/page", settings = settingsOf(profile()), storage = {}, setupWindow } = {}) {
+    const vc = new VirtualConsole(); // swallow jsdom "not implemented" noise
+    vc.on("error", () => {});
+    vc.on("jsdomError", () => {});
+    const dom = new JSDOM(`<!doctype html><html><head></head><body>${html}</body></html>`, {
+        url,
+        runScripts: "outside-only",
+        pretendToBeVisual: true,
+        virtualConsole: vc,
+    });
+    const { window } = dom;
+    if (!window.CSS) window.CSS = {};
+    if (!window.CSS.escape) window.CSS.escape = (s) => s.replace(/[^a-zA-Z0-9_-]/g, (c) => `\\${c}`);
+    const listeners = { message: [], changed: [] };
+    const sentMessages = [];
+    const store = { ...storage, [SETTINGS_KEY]: settings };
+    window.chrome = {
+        runtime: {
+            onMessage: { addListener: (fn) => listeners.message.push(fn) },
+            sendMessage: async (msg) => { sentMessages.push(msg); return {}; },
+            lastError: null,
+        },
+        storage: {
+            local: {
+                get: async (k) => {
+                    if (Array.isArray(k)) {
+                        const out = {};
+                        for (const key of k) {
+                            if (Object.prototype.hasOwnProperty.call(store, key))
+                                out[key] = store[key];
+                        }
+                        return out;
+                    }
+                    if (k == null)
+                        return { ...store };
+                    return Object.prototype.hasOwnProperty.call(store, k) ? { [k]: store[k] } : {};
+                },
+                set: async (obj) => { Object.assign(store, obj); },
+            },
+            onChanged: { addListener: (fn) => listeners.changed.push(fn) },
+        },
+    };
+    if (setupWindow) setupWindow(window);
+    const wrappedListeners = new WeakMap();
+    const origAdd = window.EventTarget.prototype.addEventListener;
+    const origRem = window.EventTarget.prototype.removeEventListener;
+    const wrapListener = (fn) => {
+        if (typeof fn !== "function") return fn;
+        let wrapped = wrappedListeners.get(fn);
+        if (!wrapped) {
+            wrapped = function (e) {
+                const ev = (e && e[TRUSTED_SYM])
+                    ? new Proxy(e, {
+                        get(target, prop) {
+                            if (prop === "isTrusted") return true;
+                            const val = Reflect.get(target, prop, target);
+                            return typeof val === "function" ? val.bind(target) : val;
+                        },
+                    })
+                    : e;
+                return fn.call(this, ev);
+            };
+            wrappedListeners.set(fn, wrapped);
+        }
+        return wrapped;
+    };
+    window.EventTarget.prototype.addEventListener = function (type, fn, opts) {
+        return origAdd.call(this, type, wrapListener(fn), opts);
+    };
+    window.EventTarget.prototype.removeEventListener = function (type, fn, opts) {
+        return origRem.call(this, type, wrappedListeners.get(fn) || fn, opts);
+    };
+    window.eval(src);
+    return { window, listeners, store, dom, sentMessages };
+}
+
+const send = (pg, msg) => {
+    let out;
+    pg.listeners.message[0](msg, {}, (r) => { out = r; });
+    return out;
+};
+async function changeSettings(pg, settings) {
+    pg.store[SETTINGS_KEY] = settings;
+    for (const fn of pg.listeners.changed) fn({ [SETTINGS_KEY]: { newValue: settings } }, "local");
+    await sleep(400); // debounce 150ms + async init + scan
+}
+
+async function main() {
+    // 1. basic blur masking on init ----------------------------------------
+    {
+        const pg = makePage(`<p>Contact user@example.com today</p>`);
+        await sleep(80);
+        const span = pg.window.document.querySelector("[data-leakveil]");
+        check("blur: email wrapped in masked span", !!span);
+        check("blur: kind is email", span?.getAttribute("data-leakveil") === "email");
+        check("blur: blur class applied", span?.classList.contains("lv-mode-blur"));
+        pg.dom.window.close();
+    }
+    // 2. solid mode ---------------------------------------------------------
+    {
+        const pg = makePage(`<p>key ${FAKE_STRIPE_KEY} end</p>`, { settings: settingsOf(profile({ mode: "solid" })) });
+        await sleep(80);
+        const span = pg.window.document.querySelector("[data-leakveil]");
+        check("solid: solid class applied", span?.classList.contains("lv-mode-solid"));
+        pg.dom.window.close();
+    }
+    // 3. fake mode ----------------------------------------------------------
+    {
+        const pg = makePage(`<p>a fake@x.example b</p><p>c fake@x.example d</p>`, { settings: settingsOf(profile({ mode: "fake" })) });
+        await sleep(80);
+        const spans = [...pg.window.document.querySelectorAll("[data-leakveil]")];
+        check("fake: both occurrences masked", spans.length === 2);
+        check("fake: text replaced", spans.every((s) => !s.textContent.includes("fake@x.example")));
+        check("fake: same original -> same fake", spans[0]?.textContent === spans[1]?.textContent);
+        check("fake: body no longer contains original", !pg.window.document.body.textContent.includes("fake@x.example"));
+        pg.dom.window.close();
+    }
+    // 3b. fake mode is idempotent under rescan (no re-mask loop) --------------
+    {
+        // Detector-shaped fakes (the phone/email/ip/card fakes all re-match
+        // their own detectors) must NOT be re-masked: the masked-span guard
+        // is what prevents an infinite fake->fake->fake replacement loop.
+        const pg = makePage(`<p>call +44 7700 900123 or mail a@b.co now</p>`, { settings: settingsOf(profile({ mode: "fake" })) });
+        await sleep(80);
+        const before = pg.window.document.body.innerHTML;
+        const countBefore = pg.window.document.querySelectorAll("[data-leakveil]").length;
+        check("setup: two fakes placed", countBefore === 2);
+        // force a full rescan by toggling enabled off and on
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        await changeSettings(pg, settingsOf(profile({ enabled: true, mode: "fake" })));
+        await sleep(200);
+        const countAfter = pg.window.document.querySelectorAll("[data-leakveil]").length;
+        check("fake: rescan does not multiply masks", countAfter === 2);
+        check("fake: no nested masks (no re-mask of a fake)",
+            pg.window.document.querySelectorAll("[data-leakveil] [data-leakveil]").length === 0);
+        check("fake: no runaway fake-counter text (user1/user2 not user900)",
+            !/user\d{3,}@example\.com/.test(pg.window.document.body.textContent));
+        pg.dom.window.close();
+    }
+    // 4. pixelate without canvas must fail CLOSED (solid), not show cleartext
+    {
+        const pg = makePage(`<p>secret user@example.com tail</p>`, { settings: settingsOf(profile({ mode: "pixelate" })) });
+        await sleep(80);
+        const span = pg.window.document.querySelector("[data-leakveil]");
+        const cls = span?.className || "";
+        const hasCanvas = !!span?.querySelector("canvas");
+        check(
+            "pixelate: without canvas 2d support, falls back to solid (no cleartext, no unmasked pixelate span)",
+            hasCanvas || cls.includes("lv-mode-solid"),
+        );
+        pg.dom.window.close();
+    }
+    // 5. SKIP_TAGS respected; CODE stays scannable --------------------------
+    {
+        const pg = makePage(`
+          <script>var k = "${FAKE_STRIPE_KEY}";</script>
+          <textarea>${FAKE_STRIPE_KEY}</textarea>
+          <input value="${FAKE_STRIPE_KEY}">
+          <code>${FAKE_STRIPE_KEY}</code>`);
+        await sleep(80);
+        check("skip: script untouched", pg.window.document.querySelector("script")?.textContent.includes(SK_LIVE_PREFIX));
+        check("skip: textarea untouched", pg.window.document.querySelector("textarea")?.textContent.includes(SK_LIVE_PREFIX));
+        check("skip: input untouched", pg.window.document.querySelector("input")?.value.includes(SK_LIVE_PREFIX));
+        check("code IS masked (devs record editors)", !!pg.window.document.querySelector("code [data-leakveil]"));
+        pg.dom.window.close();
+    }
+    // 6. mutation pickup -----------------------------------------------------
+    {
+        const pg = makePage(`<div id="host">clean</div>`);
+        await sleep(80);
+        const p = pg.window.document.createElement("p");
+        p.textContent = `leaked ${FAKE_STRIPE_KEY} now`;
+        pg.window.document.getElementById("host").appendChild(p);
+        await sleep(250);
+        check("mutation: dynamically added secret masked", !!pg.window.document.querySelector("[data-leakveil='apiKey']"));
+        pg.dom.window.close();
+    }
+    // 7. panic toggle ---------------------------------------------------------
+    {
+        const pg = makePage(`<p>hi</p>`);
+        await sleep(80);
+        const r1 = send(pg, { type: "leakveil:panic" });
+        check("panic: overlay added", !!pg.window.document.getElementById("leakveil-panic-overlay"));
+        check("panic: reports on", r1?.panicOn === true);
+        // page tries to remove it -> a mutation should recreate it
+        pg.window.document.getElementById("leakveil-panic-overlay").remove();
+        pg.window.document.body.appendChild(pg.window.document.createElement("b"));
+        await sleep(120);
+        check("panic: page-removed overlay recreated", !!pg.window.document.getElementById("leakveil-panic-overlay"));
+        const r2 = send(pg, { type: "leakveil:panic" });
+        check("panic: toggled off", r2?.panicOn === false && !pg.window.document.getElementById("leakveil-panic-overlay"));
+        pg.dom.window.close();
+    }
+    // 8. settings change: disable -> exact restore ---------------------------
+    {
+        const pg = makePage(`<p>Mail user@example.com or admin@test.org now</p>`);
+        await sleep(80);
+        check("setup: two masks", pg.window.document.querySelectorAll("[data-leakveil]").length === 2);
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("disable: no masks remain", pg.window.document.querySelectorAll("[data-leakveil]").length === 0);
+        check("disable: original text restored exactly",
+            pg.window.document.body.textContent.trim() === "Mail user@example.com or admin@test.org now");
+        await changeSettings(pg, settingsOf(profile({ enabled: true, mode: "solid" })));
+        check("re-enable solid: re-masked", pg.window.document.querySelectorAll("[data-leakveil].lv-mode-solid").length === 2);
+        pg.dom.window.close();
+    }
+    // 8b. rapid settings changes coalesce to the LAST state -------------------
+    {
+        const pg = makePage(`<p>Mail user@example.com today</p>`);
+        await sleep(80);
+        check("setup: masked", pg.window.document.querySelectorAll("[data-leakveil]").length === 1);
+        // Three rapid-fire changes with no settle time between them; the
+        // debounce must coalesce and the final visible state must reflect
+        // ONLY the last settings, never a stale intermediate one.
+        for (const fn of pg.listeners.changed) fn({ [SETTINGS_KEY]: { newValue: settingsOf(profile({ enabled: false })) } }, "local");
+        for (const fn of pg.listeners.changed) fn({ [SETTINGS_KEY]: { newValue: settingsOf(profile({ enabled: true, mode: "blur" })) } }, "local");
+        pg.store[SETTINGS_KEY] = settingsOf(profile({ enabled: true, mode: "solid" }));
+        for (const fn of pg.listeners.changed) fn({ [SETTINGS_KEY]: { newValue: pg.store[SETTINGS_KEY] } }, "local");
+        await sleep(500);
+        const spans = pg.window.document.querySelectorAll("[data-leakveil]");
+        check("rapid changes: final state is last settings (solid, 1 mask)",
+            spans.length === 1 && spans[0].classList.contains("lv-mode-solid"));
+        await sleep(300);
+        check("rapid changes: state stays settled (no late rescan flips it)",
+            pg.window.document.querySelectorAll("[data-leakveil].lv-mode-solid").length === 1);
+        pg.dom.window.close();
+    }
+    // 9. multiple secrets in one text node -----------------------------------
+    {
+        const pg = makePage(`<p>ips 10.0.0.1 and 192.168.0.1 differ</p>`);
+        await sleep(80);
+        check("multi-hit node: both masked", pg.window.document.querySelectorAll("[data-leakveil='ip']").length === 2);
+        pg.dom.window.close();
+    }
+    // 10. card validator gate end-to-end --------------------------------------
+    {
+        const pg = makePage(`<p>good 4111 1111 1111 1111 bad 4111 1111 1111 1112</p>`);
+        await sleep(80);
+        const cards = pg.window.document.querySelectorAll("[data-leakveil='card']");
+        check("card: only luhn-valid masked", cards.length === 1 && cards[0].textContent.includes("1111 1111"));
+        check("card: bad-luhn text left in page", pg.window.document.body.textContent.includes("1112"));
+        pg.dom.window.close();
+    }
+    // 11. remembered click-blur applied on load --------------------------------
+    {
+        const pg = makePage(`<div id="secretPanel">panel</div>`, {
+            storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#secretPanel"] } },
+        });
+        await sleep(120);
+        check("clickblur: remembered selector blurred on load",
+            pg.window.document.getElementById("secretPanel")?.classList.contains("leakveil-clickblurred"));
+        pg.dom.window.close();
+    }
+    // 12. pick mode click blurs and remembers ----------------------------------
+    {
+        const pg = makePage(`<div><span id="target">pick me</span></div>`);
+        await sleep(80);
+        send(pg, { type: "leakveil:pickStart" });
+        const t = pg.window.document.getElementById("target");
+        const ev = trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+        t.dispatchEvent(ev);
+        await sleep(60);
+        check("pick: clicked element blurred", t.classList.contains("leakveil-clickblurred"));
+        const remembered = pg.store[CLICKBLUR_KEY]?.["https://example.test"] || [];
+        check("pick: selector remembered", remembered.some((s) => s.includes("#target")));
+        pg.dom.window.close();
+    }
+    // 13. open shadow root scanned ---------------------------------------------
+    {
+        const pg = makePage(`<div id="shadowHost"></div>`);
+        const sr = pg.window.document.getElementById("shadowHost").attachShadow({ mode: "open" });
+        sr.innerHTML = `<p>shadow user@example.com</p>`;
+        await sleep(150);
+        check("shadow dom: masked inside open shadow root", !!sr.querySelector("[data-leakveil='email']"));
+        check("shadow dom: #leakveil-styles injected into open shadow root", !!sr.querySelector("style#leakveil-styles"));
+        pg.dom.window.close();
+    }
+    // 14. getState reports --------------------------------------------------------
+    {
+        const pg = makePage(`<p>user@example.com</p>`);
+        await sleep(80);
+        const st = send(pg, { type: "leakveil:getState" });
+        check("getState: masked count, enabled, and panicOn reported", st?.ok === true && st.masked === 1 && st.enabled === true && st.panicOn === false);
+        pg.dom.window.close();
+    }
+    // 15. panic explicit state + click-dismiss relay -----------------------------
+    {
+        const pg = makePage(`<p>hi</p>`);
+        await sleep(80);
+        const r1 = send(pg, { type: "leakveil:panic", state: true });
+        const r2 = send(pg, { type: "leakveil:panic", state: true });
+        const st = send(pg, { type: "leakveil:getState" });
+        check("panic explicit state=true is idempotent", r1?.panicOn === true && r2?.panicOn === true && st?.panicOn === true);
+        // Untrusted synthetic click() must NOT dismiss panic overlay
+        pg.window.document.getElementById("leakveil-panic-overlay").click();
+        await sleep(20);
+        check("panic untrusted click() does NOT dismiss overlay or notify runtime",
+            !!pg.window.document.getElementById("leakveil-panic-overlay") &&
+            !pg.sentMessages.some((m) => m?.type === "leakveil:panic-dismiss"));
+        // Trusted user click DOES dismiss panic overlay
+        pg.window.document.getElementById("leakveil-panic-overlay").dispatchEvent(
+            trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })),
+        );
+        await sleep(20);
+        check("panic trusted click-dismiss removes overlay and notifies runtime",
+            !pg.window.document.getElementById("leakveil-panic-overlay") &&
+            pg.sentMessages.some((m) => m?.type === "leakveil:panic-dismiss"));
+        const r3 = send(pg, { type: "leakveil:panic", state: false });
+        check("panic explicit state=false stays cleanly off", r3?.panicOn === false);
+        pg.dom.window.close();
+    }
+    // 16. dynamically inserted shadow host masked + styled -----------------------
+    {
+        const pg = makePage(`<div id="box"></div>`);
+        await sleep(80);
+        const host = pg.window.document.createElement("div");
+        const sr = host.attachShadow({ mode: "open" });
+        sr.innerHTML = `<p>dynamic dyn@example.com</p>`;
+        pg.window.document.getElementById("box").appendChild(host);
+        await sleep(160);
+        check("dynamic shadow host: secret masked", !!sr.querySelector("[data-leakveil='email']"));
+        check("dynamic shadow host: #leakveil-styles injected", !!sr.querySelector("style#leakveil-styles"));
+        pg.dom.window.close();
+    }
+    // 17. dialog opened while panic active promotes overlay into modal -----------
+    {
+        const pg = makePage(`<dialog id="dlg"><p>modal</p></dialog>`);
+        await sleep(80);
+        const doc = pg.window.document;
+        const dlg = doc.getElementById("dlg");
+        let isModal = false;
+        let showCalls = 0;
+        let hideCalls = 0;
+        let popoverOpen = false;
+        const origQSA = doc.querySelectorAll.bind(doc);
+        doc.querySelectorAll = (sel) => (sel === "dialog:modal" ? (isModal ? [dlg] : []) : origQSA(sel));
+        pg.window.HTMLElement.prototype.showPopover = function () { showCalls++; popoverOpen = true; };
+        pg.window.HTMLElement.prototype.hidePopover = function () { hideCalls++; popoverOpen = false; };
+        const origMatches = pg.window.HTMLElement.prototype.matches;
+        pg.window.HTMLElement.prototype.matches = function (sel) {
+            if (sel === ":popover-open") return popoverOpen && this.id === "leakveil-panic-overlay";
+            return origMatches.call(this, sel);
+        };
+
+        send(pg, { type: "leakveil:panic", state: true });
+        const ov = doc.getElementById("leakveil-panic-overlay");
+        check("panic-then-modal setup: initially mounted on html", ov?.parentNode === doc.documentElement && showCalls === 1);
+
+        isModal = true;
+        dlg.setAttribute("open", "");
+        await sleep(50);
+        check("panic-then-modal: overlay re-mounted inside dialog and re-promoted",
+            dlg.contains(ov) && hideCalls >= 1 && showCalls >= 2);
+
+        isModal = false;
+        dlg.removeAttribute("open");
+        await sleep(50);
+        check("panic-then-modal close: overlay moves back to html", ov.parentNode === doc.documentElement && showCalls >= 3);
+        pg.dom.window.close();
+    }
+    // 18. IPv6 + ZIP+4 rejection in DOM -----------------------------------------
+    {
+        const pg = makePage(`<p>v6 2001:db8:400f:80d::200e time 12:34:56 mac 00:1A:2B:3C:4D:5E zip 92998-3874</p>`);
+        await sleep(80);
+        const ips = [...pg.window.document.querySelectorAll("[data-leakveil='ip']")];
+        const phones = [...pg.window.document.querySelectorAll("[data-leakveil='phone']")];
+        check("ipv6: masked in DOM, timestamp/MAC rejected", ips.length === 1 && ips[0].textContent === "2001:db8:400f:80d::200e");
+        check("zip+4: 92998-3874 not masked as phone", phones.length === 0);
+        pg.dom.window.close();
+    }
+    // 19. split-span masking inside <td>/<button> + non-merge across <td> + <svg> skipped + exact restore
+    {
+        const html = `
+          <table><tr>
+            <td id="cell1"><span>4111</span> <span>1111</span> <span>1111</span> <span>1111</span></td>
+            <td id="cell2">4111 1111</td>
+            <td id="cell3">1111 1111</td>
+          </tr></table>
+          <button id="btn-card"><b>4111</b> <i>1111 1111 1111</i></button>
+          <svg id="svg-card"><text><tspan>4111 1111</tspan><tspan> 1111 1111</tspan></text></svg>
+        `;
+        const pg = makePage(html);
+        await sleep(80);
+        const d = pg.window.document;
+        const c1Before = d.getElementById("cell1").innerHTML;
+        check("split card in <td> masked", d.querySelectorAll("#cell1 [data-leakveil='card']").length >= 2);
+        check("split card in <button> masked", d.querySelectorAll("#btn-card [data-leakveil='card']").length >= 2);
+        check("adjacent <td> cells NOT merged", d.querySelectorAll("#cell2 [data-leakveil], #cell3 [data-leakveil]").length === 0);
+        check("<svg> skipped in split-span pass", d.querySelectorAll("#svg-card [data-leakveil]").length === 0);
+        // switch to fake mode and then disable -> exact restore
+        await changeSettings(pg, settingsOf(profile({ mode: "fake" })));
+        check("split card fake mode replaces text without leaking card", !d.getElementById("cell1").textContent.includes("4111"));
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("split card disabled: 0 masks remain", d.querySelectorAll("[data-leakveil]").length === 0);
+        check("split card disabled: exact text restored", d.getElementById("cell1").textContent === "4111 1111 1111 1111");
+        check("split card disabled: span structure intact", d.getElementById("cell1").querySelectorAll("span").length === 4 && c1Before.length > 0);
+        pg.dom.window.close();
+    }
+    // 20. readonly inputs masked visually without mutating .value -------------
+    {
+        const pg = makePage(`
+          <input id="ro" readonly value="${FAKE_STRIPE_KEY}" />
+          <textarea id="ta-ro" readonly>user@example.com</textarea>
+          <input id="ed" value="${FAKE_STRIPE_KEY}" />
+          <input id="dis" disabled value="${FAKE_STRIPE_KEY}" />
+        `);
+        await sleep(80);
+        const d = pg.window.document;
+        const ro = d.getElementById("ro");
+        const taRo = d.getElementById("ta-ro");
+        check("readonly input masked visually, .value untouched",
+            ro.classList.contains("leakveil-masked") && ro.getAttribute("data-leakveil") === "apiKey" &&
+            ro.value === FAKE_STRIPE_KEY);
+        check("readonly textarea masked visually, .value untouched",
+            taRo.classList.contains("leakveil-masked") && taRo.getAttribute("data-leakveil") === "email" &&
+            taRo.value === "user@example.com");
+        check("editable and disabled inputs remain untouched",
+            !d.getElementById("ed").classList.contains("leakveil-masked") &&
+            !d.getElementById("dis").classList.contains("leakveil-masked"));
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("readonly inputs clean up on disable without removing element",
+            !!d.getElementById("ro") && !ro.classList.contains("leakveil-masked") && !ro.hasAttribute("data-leakveil"));
+        pg.dom.window.close();
+    }
+    // 21. Alt+Click selective reveal/re-blur + mutation stability + normal click no-op
+    {
+        const pg = makePage(`<p id="p">mail user@example.com</p>`, { settings: settingsOf(profile({ mode: "fake" })) });
+        await sleep(80);
+        const d = pg.window.document;
+        const span = d.querySelector("[data-leakveil='email']");
+        check("masked span has Alt+Click title hint", span?.getAttribute("title") === "Alt+Click to reveal/hide");
+        const fakeText = span.textContent;
+        // Normal click and untrusted Alt+Click must do nothing
+        span.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: false })));
+        span.dispatchEvent(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true }));
+        await sleep(20);
+        check("normal click and untrusted Alt+Click do NOT reveal", span.textContent === fakeText && span.classList.contains("leakveil-masked"));
+        // Trusted Alt+Click reveals original text and skips MutationObserver re-mask
+        span.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(160);
+        check("Alt+Click reveals original text in fake mode and stays revealed",
+            span.getAttribute("data-leakveil-revealed") === "1" &&
+            !span.classList.contains("leakveil-masked") &&
+            span.textContent === "user@example.com");
+        // Second trusted Alt+Click swaps back to fake text
+        span.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        check("second Alt+Click re-masks back to fake text",
+            !span.hasAttribute("data-leakveil-revealed") &&
+            span.classList.contains("leakveil-masked") &&
+            span.textContent === fakeText);
+        pg.dom.window.close();
+    }
+    // 22. right-click context blur/unblur & resetOverrides ---------------------
+    {
+        const pg = makePage(`<img id="cardImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" /><p id="p2">user@example.com</p>`);
+        await sleep(80);
+        const d = pg.window.document;
+        const img = d.getElementById("cardImg");
+        img.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        check("contextBlur blurs target <img>", img.classList.contains("leakveil-manual-blur"));
+        img.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextUnblur" });
+        check("contextUnblur unblurs target <img>", !img.classList.contains("leakveil-manual-blur"));
+        img.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        const span = d.querySelector("#p2 [data-leakveil='email']");
+        span.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        send(pg, { type: "leakveil:resetOverrides" });
+        await sleep(100);
+        check("resetOverrides clears manual blurs and Alt+Click reveals",
+            !img.classList.contains("leakveil-manual-blur") &&
+            !span.hasAttribute("data-leakveil-revealed") &&
+            d.querySelectorAll("#p2 [data-leakveil='email'].leakveil-masked").length === 1);
+        pg.dom.window.close();
+    }
+    // 23. per-site pause via pausedHosts + hostname in getState ----------------
+    {
+        const s = settingsOf(profile());
+        s.pausedHosts = ["example.test"];
+        const pg = makePage(`<p>user@example.com</p>`, { settings: s });
+        await sleep(80);
+        const st = send(pg, { type: "leakveil:getState" });
+        check("pausedHosts disables masking on matching hostname and getState reports hostname/sitePaused",
+            st?.hostname === "example.test" && st?.sitePaused === true && st?.enabled === false &&
+            pg.window.document.querySelectorAll("[data-leakveil]").length === 0);
+        pg.dom.window.close();
+    }
+    // 24. pixelate mode renders canvases with shared offscreen reuse & restores -
+    {
+        let canvasesCreated = 0;
+        const pg = makePage(
+            `<p>a@x.org b@x.org c@x.org</p><p id="c"><span>4111</span> <span>1111</span> <span>1111</span> <span>1111</span></p>`,
+            {
+                settings: settingsOf(profile({ mode: "pixelate" })),
+                setupWindow: (win) => {
+                    const origCreate = win.document.createElement.bind(win.document);
+                    win.document.createElement = (tag, ...rest) => {
+                        if (String(tag).toLowerCase() === "canvas") canvasesCreated++;
+                        return origCreate(tag, ...rest);
+                    };
+                    win.HTMLCanvasElement.prototype.getContext = function (type) {
+                        if (type !== "2d") return null;
+                        return {
+                            font: "",
+                            fillStyle: "#000",
+                            textBaseline: "alphabetic",
+                            imageSmoothingEnabled: true,
+                            measureText: (t) => ({ width: (t || "").length * 8 }),
+                            fillRect: () => {},
+                            fillText: () => {},
+                            clearRect: () => {},
+                            drawImage: () => {},
+                        };
+                    };
+                },
+            },
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        const spans = [...d.querySelectorAll("[data-leakveil]")];
+        check("pixelate: all 10 spans (3 emails + 4 card segments + 3 spaces) masked with lv-mode-pixelate and child <canvas>",
+            spans.length === 10 &&
+            spans.every((s) => s.classList.contains("lv-mode-pixelate") && !!s.querySelector("canvas") && s.textContent === ""));
+        check("pixelate: shared measure/crush canvases reused (<= 12 created for 10 spans)",
+            canvasesCreated <= 12);
+        const firstSpan = spans[0];
+        firstSpan.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        check("pixelate: Alt+Click reveals original text",
+            firstSpan.getAttribute("data-leakveil-revealed") === "1" && firstSpan.textContent === "a@x.org");
+        firstSpan.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        check("pixelate: second Alt+Click re-pixelates with canvas",
+            !firstSpan.hasAttribute("data-leakveil-revealed") && !!firstSpan.querySelector("canvas") && firstSpan.textContent === "");
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("pixelate: disable restores exact original text",
+            d.body.textContent.trim() === "a@x.org b@x.org c@x.org4111 1111 1111 1111" &&
+            d.querySelectorAll("[data-leakveil]").length === 0);
+        pg.dom.window.close();
+    }
+    // 25. multi-frame pick sync, Escape cancel, idempotent enable, html/body guard
+    {
+        const pg = makePage(`<div id="t">pick</div>`);
+        await sleep(80);
+        const d = pg.window.document;
+        send(pg, { type: "leakveil:pickStart" });
+        send(pg, { type: "leakveil:pickStart" }); // idempotent second start
+        const t = d.getElementById("t");
+        // Untrusted click/Escape during pickMode must be ignored
+        t.dispatchEvent(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+        d.dispatchEvent(new pg.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await sleep(20);
+        check("pick: untrusted click and Escape are ignored",
+            !t.classList.contains("leakveil-clickblurred") &&
+            !pg.sentMessages.some((m) => m?.type === "leakveil:pickDone" || m?.type === "leakveil:pickCancel"));
+        // Trusted clicking <body> must NOT blur body; cancels pick cleanly
+        d.body.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        await sleep(20);
+        check("pick: clicking body does not blur body and sends pickCancel",
+            !d.body.classList.contains("leakveil-clickblurred") &&
+            pg.sentMessages.some((m) => m?.type === "leakveil:pickCancel"));
+        // Trusted Escape cancels pick mode and notifies background
+        send(pg, { type: "leakveil:pickStart" });
+        d.dispatchEvent(trusted(new pg.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+        await sleep(20);
+        t.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        check("pick: Escape disables pickMode and sends pickCancel",
+            !t.classList.contains("leakveil-clickblurred") &&
+            pg.sentMessages.filter((m) => m?.type === "leakveil:pickCancel").length >= 2);
+        // leakveil:pickStop disables active pickMode (from another frame)
+        send(pg, { type: "leakveil:pickStart" });
+        send(pg, { type: "leakveil:pickStop" });
+        t.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        check("pick: leakveil:pickStop disables pickMode across frames",
+            !t.classList.contains("leakveil-clickblurred"));
+        pg.dom.window.close();
+    }
+    // 26. clickblur storage cache, sitePaused strip/restore, resetOverrides clears clickblur
+    {
+        let clickblurGets = 0;
+        const pg = makePage(`<div id="cbTarget">secret panel</div><p id="autoP">user@example.com</p>`, {
+            storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#cbTarget"] } },
+            setupWindow: (win) => {
+                const origGet = win.chrome.storage.local.get;
+                win.chrome.storage.local.get = async (k) => {
+                    if (k === CLICKBLUR_KEY || (Array.isArray(k) && k.includes(CLICKBLUR_KEY))) clickblurGets++;
+                    return origGet(k);
+                };
+            },
+        });
+        await sleep(100);
+        const d = pg.window.document;
+        const cb = d.getElementById("cbTarget");
+        check("clickblur: applied on load with single storage read",
+            cb.classList.contains("leakveil-clickblurred") && clickblurGets === 1);
+        // Trigger several DOM mutations; cached selectors must not re-read storage
+        for (let i = 0; i < 3; i++) {
+            const p = d.createElement("p");
+            p.textContent = `note ${i}`;
+            d.body.appendChild(p);
+            await sleep(80);
+        }
+        check("clickblur: DOM mutations use in-memory cache (no repeated storage.get)",
+            clickblurGets === 1);
+        // Pause site -> .leakveil-clickblurred stripped visually, storage kept
+        await changeSettings(pg, { ...settingsOf(profile()), pausedHosts: ["example.test"] });
+        check("clickblur: sitePaused strips .leakveil-clickblurred visually while keeping storage",
+            !cb.classList.contains("leakveil-clickblurred") &&
+            pg.store[CLICKBLUR_KEY]["https://example.test"].includes("#cbTarget"));
+        // Unpause -> restored automatically from cache
+        await changeSettings(pg, { ...settingsOf(profile()), pausedHosts: [] });
+        check("clickblur: unpausing restores .leakveil-clickblurred",
+            cb.classList.contains("leakveil-clickblurred"));
+        // resetOverrides clears .leakveil-clickblurred AND removes origin from CLICKBLUR_KEY
+        send(pg, { type: "leakveil:resetOverrides" });
+        await sleep(120);
+        check("resetOverrides: clears .leakveil-clickblurred and deletes origin from storage",
+            !cb.classList.contains("leakveil-clickblurred") &&
+            !pg.store[CLICKBLUR_KEY]?.["https://example.test"]);
+        pg.dom.window.close();
+    }
+    // 27. stacked manual blur + auto mask unblurs in one action & mode-aware re-hide
+    {
+        const pg = makePage(`<div id="wrap"><span id="inner">user@example.com</span></div>`, {
+            settings: settingsOf(profile({ mode: "blur" })),
+        });
+        await sleep(80);
+        const d = pg.window.document;
+        const wrap = d.getElementById("wrap");
+        wrap.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        const masked = d.querySelector("#inner [data-leakveil='email']");
+        check("stacked setup: wrapper manual-blurred and inner auto-masked",
+            wrap.classList.contains("leakveil-manual-blur") && !!masked);
+        // Right-clicking inside inner masked span and invoking contextUnblur clears BOTH
+        masked.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextUnblur" });
+        check("stacked contextUnblur: clears manual blur AND reveals underlying auto mask",
+            !wrap.classList.contains("leakveil-manual-blur") &&
+            masked.getAttribute("data-leakveil-revealed") === "1");
+        // Switch mode to solid while revealed, then re-hide via Alt+Click -> uses solid!
+        await changeSettings(pg, settingsOf(profile({ mode: "solid" })));
+        const maskedAfterSwitch = d.querySelector("#inner [data-leakveil='email']");
+        check("mode switch preserves revealed state", maskedAfterSwitch?.getAttribute("data-leakveil-revealed") === "1");
+        maskedAfterSwitch.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        check("mode-aware re-hide: Alt+Click re-masks with active solid mode instead of stale blur",
+            !maskedAfterSwitch.hasAttribute("data-leakveil-revealed") &&
+            maskedAfterSwitch.classList.contains("lv-mode-solid") &&
+            !maskedAfterSwitch.classList.contains("lv-mode-blur"));
+        pg.dom.window.close();
+    }
+    // 28. corrupt profile.mode fails safe, onMessage returns false, live masked count & shadow prune, multi-line pixelate fail-closed
+    {
+        const pg = makePage(`<div id="row"><p id="p1">user@example.com</p><div id="shHost"></div></div>`, {
+            settings: settingsOf(profile({ mode: "bogus-mode" })),
+        });
+        const sh = pg.window.document.getElementById("shHost").attachShadow({ mode: "open" });
+        sh.innerHTML = `<p>shadow@example.com</p>`;
+        await sleep(140);
+        const d = pg.window.document;
+        const firstSpan = d.querySelector("#p1 [data-leakveil]");
+        check("corrupt profile.mode fails safe to lv-mode-blur (never undefined)",
+            !!firstSpan && firstSpan.classList.contains("lv-mode-blur") && !firstSpan.className.includes("undefined"));
+        // Verify onMessage returns false (no dangling async channel)
+        let msgRet;
+        msgRet = pg.listeners.message[0]({ type: "leakveil:getState" }, {}, () => {});
+        check("onMessage returns false for sync messages", msgRet === false);
+        msgRet = pg.listeners.message[0]({ type: "leakveil:unknown" }, {}, () => {});
+        check("onMessage returns false for unknown messages", msgRet === false);
+        // Live masked count drops when nodes/shadow host are removed
+        const st1 = send(pg, { type: "leakveil:getState" });
+        d.getElementById("shHost").remove();
+        d.getElementById("p1").remove();
+        const st2 = send(pg, { type: "leakveil:getState" });
+        check("live masked count reflects removed nodes and detached shadow hosts",
+            st1.masked === 2 && st2.masked === 0);
+        pg.dom.window.close();
+    }
+    {
+        const pg = makePage(
+            `<pre>${FAKE_RSA_PEM}</pre>`,
+            {
+                settings: settingsOf(profile({ mode: "pixelate" })),
+                setupWindow: (win) => {
+                    win.HTMLCanvasElement.prototype.getContext = function (type) {
+                        if (type !== "2d") return null;
+                        return {
+                            font: "", fillStyle: "#000", textBaseline: "alphabetic", imageSmoothingEnabled: true,
+                            measureText: (t) => ({ width: (t || "").length * 8 }),
+                            fillRect: () => {}, fillText: () => {}, clearRect: () => {}, drawImage: () => {},
+                        };
+                    };
+                },
+            },
+        );
+        await sleep(100);
+        const pemSpan = pg.window.document.querySelector("[data-leakveil='apiKey']");
+        check("pixelate: multi-line PEM block fails closed cleanly to lv-mode-solid",
+            !!pemSpan && pemSpan.classList.contains("lv-mode-solid") && !pemSpan.classList.contains("lv-mode-pixelate"));
+        pg.dom.window.close();
+    }
+    // 29. Arabic-Indic / Persian digits mask & restore verbatim ----------------
+    {
+        const pg = makePage(`<p id="ar">card ٤١١١ ١١١١ ١١١١ ١١١١ ip ١٩٢.١٦٨.١.٢٠ phone ۰۹۱۲-۳۴۵-۶۷۸۹</p>`, {
+            settings: settingsOf(profile({ mode: "fake" })),
+        });
+        await sleep(80);
+        const d = pg.window.document;
+        const spans = [...d.querySelectorAll("[data-leakveil]")];
+        check("arabic/persian: card, ip, and phone all masked",
+            spans.length === 3 &&
+            spans.some((s) => s.getAttribute("data-leakveil") === "card") &&
+            spans.some((s) => s.getAttribute("data-leakveil") === "ip") &&
+            spans.some((s) => s.getAttribute("data-leakveil") === "phone"));
+        check("arabic/persian: fake mode hides original Unicode digits",
+            !d.getElementById("ar").textContent.includes("٤١١١") &&
+            !d.getElementById("ar").textContent.includes("۰۹۱۲"));
+        const cardSpan = d.querySelector("[data-leakveil='card']");
+        cardSpan.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        check("arabic/persian: Alt+Click reveals exact original Arabic-Indic card digits",
+            cardSpan.getAttribute("data-leakveil-revealed") === "1" &&
+            cardSpan.textContent === "٤١١١ ١١١١ ١١١١ ١١١١");
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("arabic/persian: disabling restores exact original Unicode text",
+            d.getElementById("ar").textContent === "card ٤١١١ ١١١١ ١١١١ ١١١١ ip ١٩٢.١٦٨.١.٢٠ phone ۰۹۱۲-۳۴۵-۶۷۸۹");
+        pg.dom.window.close();
+    }
+    // 30. secret_assignment value-only masking & repeated-digit card rejection
+    {
+        const pg = makePage(`<pre id="env">API_KEY=super_secret_987654\nCARD=8888 8888 8888 8888\nPASSWORD=changeme</pre>`);
+        await sleep(80);
+        const d = pg.window.document;
+        const spans = [...d.querySelectorAll("[data-leakveil]")];
+        check("secret_assignment: masks only secret value, leaves API_KEY= visible",
+            spans.length === 1 &&
+            spans[0].getAttribute("data-leakveil") === "apiKey" &&
+            spans[0].textContent === "super_secret_987654" &&
+            d.getElementById("env").textContent.includes("API_KEY="));
+        check("repeated-digit card 8888 and placeholder changeme are not masked",
+            !spans.some((s) => s.textContent.includes("8888")) &&
+            !spans.some((s) => s.textContent.includes("changeme")));
+        pg.dom.window.close();
+    }
+    // 31. badgeUpdate emission on init, reveal/re-hide, pause, and resetOverrides
+    {
+        const pg = makePage(`<p>a@b.co and c@d.co</p>`);
+        await sleep(80);
+        const d = pg.window.document;
+        const initBadges = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate");
+        check("badgeUpdate: emitted on init with count=2 and initial=true",
+            initBadges.length >= 1 &&
+            initBadges[0].count === 2 &&
+            initBadges[0].sitePaused === false &&
+            initBadges[0].enabled === true &&
+            initBadges[0].initial === true);
+        const firstMask = d.querySelector("[data-leakveil]");
+        firstMask.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        const afterReveal = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").pop();
+        check("badgeUpdate: Alt+Click reveal emits updated count=1",
+            afterReveal?.count === 1 && afterReveal?.initial === false);
+        firstMask.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        await sleep(40);
+        const afterRehide = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").pop();
+        check("badgeUpdate: Alt+Click re-hide emits count=2", afterRehide?.count === 2);
+        await changeSettings(pg, { ...settingsOf(profile()), pausedHosts: ["example.test"] });
+        const afterPause = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").pop();
+        check("badgeUpdate: pausing emits sitePaused=true and count=0",
+            afterPause?.sitePaused === true && afterPause?.count === 0);
+        await changeSettings(pg, { ...settingsOf(profile()), pausedHosts: [] });
+        send(pg, { type: "leakveil:resetOverrides" });
+        await sleep(80);
+        const afterReset = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").pop();
+        check("badgeUpdate: after unpause + resetOverrides reports count=2",
+            afterReset?.sitePaused === false && afterReset?.count === 2);
+        pg.dom.window.close();
+    }
+    // 32. F-03/F-04/F-05/F-08/F-09 DOM regressions ---------------------------
+    {
+        const logLines = Array.from({ length: 250 }, (_, i) => `12:34:${String(i % 60).padStart(2, "0")} user${i}@example.com`).join("\n")
+            + "\n2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+        const pg = makePage(
+            `<pre id="pw">PASSWORD="Pass!@#$"\nSECRET_KEY="!@#$%^&*()"</pre>` +
+            `<pre id="bulk">${logLines}</pre>` +
+            `<p id="benign">icon@2x.png {"password": "Enter your password"}</p>` +
+            `<div id="imgWrap"><img id="mImg" alt="x" /></div>` +
+            `<input id="dynRo" value="${FAKE_STRIPE_KEY}" />`,
+            { settings: settingsOf(profile({ mode: "fake" })) },
+        );
+        await sleep(120);
+        const d = pg.window.document;
+        check("fake mode redacts symbol/short passwords completely (no Pass!@#$ leak)",
+            !d.getElementById("pw").textContent.includes("Pass") &&
+            !d.getElementById("pw").textContent.includes("!@#$") &&
+            d.querySelectorAll("#pw [data-leakveil='apiKey']").length === 2);
+        check("bulk <pre> with 250 timestamps masks all 250 emails + trailing IPv6",
+            d.querySelectorAll("#bulk [data-leakveil='email']").length === 250 &&
+            d.querySelectorAll("#bulk [data-leakveil='ip']").length === 1);
+        check("Retina asset icon@2x.png and UI JSON prose stay unmasked",
+            d.querySelectorAll("#benign [data-leakveil]").length === 0);
+        const stBefore = send(pg, { type: "leakveil:getState" });
+        const img = d.getElementById("mImg");
+        img.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        const stAfter = send(pg, { type: "leakveil:getState" });
+        check("manual contextBlur increments countLiveMasks() / getState().masked",
+            stAfter.masked === stBefore.masked + 1);
+        const dynRo = d.getElementById("dynRo");
+        dynRo.setAttribute("readonly", "");
+        await sleep(140);
+        check("dynamic readonly attribute mutation triggers readonly input masking",
+            dynRo.classList.contains("leakveil-masked") && dynRo.getAttribute("data-leakveil") === "apiKey");
+        pg.dom.window.close();
+    }
+    // 33. N-02, N-06, N-07, N-11, N-13 regressions ----------------------------
+    {
+        const pg = makePage(
+            `<div id="cbLive">panel</div><div id="decoy">decoy</div>` +
+            `<input id="roLife" readonly value="${FAKE_STRIPE_KEY}" />` +
+            `<p id="mail">user@example.com</p>`,
+            { storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#cbLive"] } } },
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        const cbLive = d.getElementById("cbLive");
+        const decoy = d.getElementById("decoy");
+        const roLife = d.getElementById("roLife");
+
+        // N-07: untrusted contextmenu cannot hijack lastContextTarget
+        cbLive.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        decoy.dispatchEvent(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        send(pg, { type: "leakveil:contextBlur" });
+        check("N-07: untrusted contextmenu does NOT hijack lastContextTarget",
+            cbLive.classList.contains("leakveil-manual-blur") && !decoy.classList.contains("leakveil-manual-blur"));
+
+        // N-06: storage.onChanged deleting selector unblurs open page immediately
+        pg.store[CLICKBLUR_KEY] = {};
+        for (const fn of pg.listeners.changed) fn({ [CLICKBLUR_KEY]: { newValue: {} } }, "local");
+        await sleep(40);
+        check("N-06: deleting clickblur selector in storage immediately unblurs open tab",
+            !cbLive.classList.contains("leakveil-clickblurred"));
+
+        // N-11: removing readonly or changing value to non-secret unmasks input
+        check("N-11 setup: readonly input initially masked", roLife.classList.contains("leakveil-masked"));
+        roLife.removeAttribute("readonly");
+        await sleep(140);
+        check("N-11: removing readonly attribute unmasks input",
+            !roLife.classList.contains("leakveil-masked") && !roLife.hasAttribute("data-leakveil"));
+        roLife.setAttribute("readonly", "");
+        await sleep(140);
+        check("N-11: restoring readonly re-masks secret input", roLife.classList.contains("leakveil-masked"));
+        roLife.setAttribute("value", "benign text");
+        await sleep(140);
+        check("N-11: changing readonly input value to non-secret unmasks it",
+            !roLife.classList.contains("leakveil-masked") && !roLife.hasAttribute("data-leakveil"));
+
+        // N-02: BFCache pageshow (persisted: true) re-emits leakveil:badgeUpdate
+        const sentBefore = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").length;
+        const psEv = new pg.window.Event("pageshow");
+        Object.defineProperty(psEv, "persisted", { value: true });
+        pg.window.dispatchEvent(psEv);
+        await sleep(20);
+        const sentAfter = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate");
+        check("N-02: pageshow(persisted=true) re-emits live badgeUpdate",
+            sentAfter.length > sentBefore && sentAfter.at(-1).count >= 1);
+        pg.dom.window.close();
+    }
+    // N-13: getEffectiveHostname() walks window.parent for nested srcdoc
+    {
+        const pg = makePage(`<p id="sd">nested@example.com</p>`, {
+            url: "about:srcdoc",
+            settings: { ...settingsOf(profile()), pausedHosts: ["parent.example"] },
+            setupWindow: (win) => {
+                Object.defineProperty(win, "parent", {
+                    value: { location: { hostname: "parent.example" }, parent: { location: { hostname: "top.example" } } },
+                    configurable: true,
+                });
+            },
+        });
+        await sleep(100);
+        const st = send(pg, { type: "leakveil:getState" });
+        check("N-13: nested srcdoc walks window.parent to inherit parent hostname and pause",
+            st?.hostname === "parent.example" && st?.sitePaused === true &&
+            pg.window.document.querySelectorAll("[data-leakveil]").length === 0);
+        pg.dom.window.close();
+    }
+    // 34. Slice 4: SKIP_TAGS lowercase svg/script/math/title untouched --------
+    {
+        const pg = makePage(
+            `<svg id="s1"><text>user@example.com</text><script>var k="${FAKE_STRIPE_KEY}";</script></svg>` +
+            `<math id="m1"><mi>user@example.com</mi></math>` +
+            `<template id="t1"><p>user@example.com</p></template>`,
+            {
+                setupWindow: (win) => {
+                    const titleEl = win.document.createElement("title");
+                    titleEl.textContent = "user@example.com";
+                    win.document.head.appendChild(titleEl);
+                },
+            },
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        check("SKIP_TAGS: lowercase svg/script/math/title/template untouched",
+            d.querySelectorAll("#s1 [data-leakveil], #m1 [data-leakveil], #t1 [data-leakveil], head [data-leakveil]").length === 0 &&
+            d.querySelector("#s1 text")?.textContent === "user@example.com" &&
+            d.querySelector("head title")?.textContent === "user@example.com");
+        pg.dom.window.close();
+    }
+    // 35. Slice 4: syntax-highlighted valueGroup split masking & multi-line <pre><code>
+    {
+        const lines = Array.from({ length: 60 }, (_, i) =>
+            `<span>API_KEY</span><span>=</span><span>secret_line_${i}_token_987654</span>`).join("\n");
+        const pg = makePage(
+            `<code id="sh1"><span>API_KEY</span><span>=</span><span>super_secret_987654</span></code>` +
+            `<pre id="sh2"><code><span>"password"</span>: <span>"hunter2_real_pw"</span></code></pre>` +
+            `<pre id="shBulk"><code>${lines}</code></pre>` +
+            `<h2 id="h2Split"><span>4111</span> <span>1111</span> <span>1111</span> <span id="last4">1111</span></h2>`,
+        );
+        await sleep(120);
+        const d = pg.window.document;
+        const sh1Masks = [...d.querySelectorAll("#sh1 [data-leakveil='apiKey']")];
+        const sh2Masks = [...d.querySelectorAll("#sh2 [data-leakveil='apiKey']")];
+        check("syntax-highlighted API_KEY=secret masks ONLY value span",
+            sh1Masks.length === 1 && sh1Masks[0].textContent === "super_secret_987654" &&
+            d.querySelector("#sh1 span").textContent === "API_KEY");
+        check("syntax-highlighted JSON password masks ONLY value",
+            sh2Masks.length === 1 && sh2Masks[0].textContent === "hunter2_real_pw" &&
+            d.querySelector("#sh2 span").textContent === "\"password\"");
+        check("multi-line <pre><code> splits on newlines and masks all 60 lines",
+            d.querySelectorAll("#shBulk [data-leakveil='apiKey']").length === 60);
+        check("<h2> inline container masks split card",
+            d.querySelectorAll("#h2Split [data-leakveil='card']").length >= 4);
+        d.getElementById("last4").textContent = "2222";
+        await sleep(140);
+        check("partial split-group update unwraps remaining connected spans when card becomes invalid",
+            d.querySelectorAll("#h2Split [data-leakveil]").length === 0 &&
+            d.getElementById("h2Split").textContent === "4111 1111 1111 2222");
+        pg.dom.window.close();
+    }
+    // 36. Slice 4: Shadow DOM direct text/inline children & late attachShadow sweep
+    {
+        let sweepFn = null;
+        const pg = makePage(`<div id="shDirect"></div><div id="shLate"></div>`, {
+            setupWindow: (win) => {
+                const origSI = win.setInterval;
+                win.setInterval = (fn, ms) => {
+                    if (ms === 30000) sweepFn = fn;
+                    return origSI(fn, ms);
+                };
+                Object.defineProperty(win.document, "visibilityState", { value: "visible", configurable: true });
+            },
+        });
+        const d = pg.window.document;
+        const sr = d.getElementById("shDirect").attachShadow({ mode: "open" });
+        sr.appendChild(d.createTextNode("direct@example.com "));
+        for (const grp of ["4111", " 1111", " 1111", " 1111"]) {
+            const sp = d.createElement("span");
+            sp.textContent = grp;
+            sr.appendChild(sp);
+        }
+        await sleep(140);
+        check("shadow dom: direct Text and direct inline <span> children under ShadowRoot masked",
+            sr.querySelectorAll("[data-leakveil='email']").length === 1 &&
+            sr.querySelectorAll("[data-leakveil='card']").length >= 2);
+
+        // Late attachShadow on already-connected host discovered on 30s sweep
+        const lateSr = d.getElementById("shLate").attachShadow({ mode: "open" });
+        const lp = d.createElement("p");
+        lp.textContent = "late@example.com";
+        lateSr.appendChild(lp);
+        check("late attachShadow setup: sweep callback captured", typeof sweepFn === "function");
+        sweepFn?.();
+        await sleep(40);
+        check("late attachShadow: 30s sweep discovers, styles, observes, and masks ShadowRoot",
+            !!lateSr.querySelector("style#leakveil-styles") &&
+            lateSr.querySelectorAll("[data-leakveil='email']").length === 1);
+        pg.dom.window.close();
+    }
+    // 37. Slice 4: Readonly inputs dynamic updates, reveal invalidation & contenteditable
+    {
+        const pg = makePage(
+            `<input id="roJs" readonly value="" />` +
+            `<input id="roPw" type="password" readonly value="${FAKE_STRIPE_KEY}" />` +
+            `<input id="roDis" readonly disabled value="user@example.com" />` +
+            `<input id="roRev" readonly value="user@example.com" />` +
+            `<textarea id="taClr" readonly>user@example.com</textarea>` +
+            `<div id="ceBox"><p>ce@example.com</p></div>`,
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        const roJs = d.getElementById("roJs");
+        const roPw = d.getElementById("roPw");
+        const roDis = d.getElementById("roDis");
+        const roRev = d.getElementById("roRev");
+        const taClr = d.getElementById("taClr");
+        const ceBox = d.getElementById("ceBox");
+
+        roJs.value = FAKE_STRIPE_KEY;
+        roJs.dispatchEvent(new pg.window.Event("change", { bubbles: true }));
+        await sleep(120);
+        check("readonly input: JS .value = ... caught via change listener",
+            roJs.classList.contains("leakveil-masked") && roJs.getAttribute("data-leakveil") === "apiKey");
+
+        check("readonly input: type=password initially unmasked", !roPw.hasAttribute("data-leakveil"));
+        roPw.setAttribute("type", "text");
+        await sleep(120);
+        check("readonly input: type=password -> text masks immediately",
+            roPw.classList.contains("leakveil-masked") && roPw.getAttribute("data-leakveil") === "apiKey");
+
+        check("readonly input: disabled initially unmasked", !roDis.hasAttribute("data-leakveil"));
+        roDis.removeAttribute("disabled");
+        await sleep(120);
+        const maskedOnEnable = roDis.hasAttribute("data-leakveil");
+        roDis.setAttribute("disabled", "");
+        await sleep(120);
+        check("readonly input: removing/adding disabled toggles masking",
+            maskedOnEnable && !roDis.hasAttribute("data-leakveil"));
+
+        roRev.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("readonly input: Alt+Click reveals", roRev.getAttribute("data-leakveil-revealed") === "1");
+        roRev.value = FAKE_STRIPE_KEY;
+        roRev.dispatchEvent(new pg.window.Event("change", { bubbles: true }));
+        await sleep(120);
+        check("readonly input: changing .value after Alt+Click reveal clears reveal and re-masks with new kind",
+            !roRev.hasAttribute("data-leakveil-revealed") &&
+            roRev.classList.contains("leakveil-masked") &&
+            roRev.getAttribute("data-leakveil") === "apiKey");
+
+        check("readonly textarea: initially masked", taClr.hasAttribute("data-leakveil"));
+        taClr.textContent = "clean";
+        await sleep(120);
+        check("readonly textarea: textContent clear unmasks it", !taClr.hasAttribute("data-leakveil"));
+
+        check("contenteditable: ceBox initially masked", d.querySelectorAll("#ceBox [data-leakveil]").length === 1);
+        Object.defineProperty(ceBox, "isContentEditable", { value: true, configurable: true });
+        ceBox.setAttribute("contenteditable", "true");
+        await sleep(40);
+        check("contenteditable: dynamic contenteditable='true' unmasks children immediately",
+            d.querySelectorAll("#ceBox [data-leakveil]").length === 0 &&
+            ceBox.textContent.trim() === "ce@example.com");
+        pg.dom.window.close();
+    }
+    // 38. Slice 4: Panic overlay (2 out-of-order dialogs, shadow dialog, popover toggle, non-bubbling dismiss)
+    {
+        const pg = makePage(`<dialog id="dlgEarly"></dialog><dialog id="dlgLate"></dialog><div id="shHost"></div>`);
+        await sleep(80);
+        const d = pg.window.document;
+        const dlgEarly = d.getElementById("dlgEarly");
+        const dlgLate = d.getElementById("dlgLate");
+        const shHost = d.getElementById("shHost");
+        const sr = shHost.attachShadow({ mode: "open" });
+        const shDlg = d.createElement("dialog");
+        sr.appendChild(shDlg);
+
+        const modals = new Set();
+        let showCalls = 0;
+        let hideCalls = 0;
+        let popoverOpen = false;
+        const origDocQSA = d.querySelectorAll.bind(d);
+        d.querySelectorAll = (sel) => (sel === "dialog:modal" ? [dlgEarly, dlgLate].filter((x) => modals.has(x)) : origDocQSA(sel));
+        const origSrQSA = sr.querySelectorAll.bind(sr);
+        sr.querySelectorAll = (sel) => (sel === "dialog:modal" ? (modals.has(shDlg) ? [shDlg] : []) : origSrQSA(sel));
+        pg.window.HTMLElement.prototype.showPopover = function () { showCalls++; popoverOpen = true; };
+        pg.window.HTMLElement.prototype.hidePopover = function () { hideCalls++; popoverOpen = false; };
+        const origMatches = pg.window.HTMLElement.prototype.matches;
+        pg.window.HTMLElement.prototype.matches = function (sel) {
+            if (sel === ":popover-open") return popoverOpen && this.id === "leakveil-panic-overlay";
+            return origMatches.call(this, sel);
+        };
+
+        // Open dlgLate FIRST, then dlgEarly SECOND (out of DOM order)
+        modals.add(dlgLate);
+        dlgLate.setAttribute("open", "");
+        send(pg, { type: "leakveil:panic", state: true });
+        const ov = d.getElementById("leakveil-panic-overlay");
+        check("panic a11y/CSS resets: role=dialog, aria-modal=true, pointer-events: auto",
+            ov?.getAttribute("role") === "dialog" &&
+            ov?.getAttribute("aria-modal") === "true" &&
+            ov?.style.getPropertyValue("pointer-events") === "auto" &&
+            ov?.style.getPropertyValue("scale") === "none");
+        check("panic dialog 1: mounted in dlgLate", dlgLate.contains(ov));
+
+        modals.add(dlgEarly);
+        dlgEarly.setAttribute("open", "");
+        await sleep(40);
+        check("panic out-of-order 2 dialogs: re-mounts into newly opened dlgEarly (not dlgLate)",
+            dlgEarly.contains(ov) && !dlgLate.contains(ov));
+
+        // Open dialog inside ShadowRoot
+        modals.add(shDlg);
+        shDlg.setAttribute("open", "");
+        await sleep(40);
+        check("panic shadow dialog: re-mounts into ShadowRoot dialog", shDlg.contains(ov));
+
+        // Later page popover toggle re-promotes panicOverlayEl
+        const showsBeforeToggle = showCalls;
+        const pagePopover = d.createElement("div");
+        d.body.appendChild(pagePopover);
+        const toggleEv = new pg.window.Event("toggle", { bubbles: false });
+        Object.defineProperty(toggleEv, "newState", { value: "open" });
+        pagePopover.dispatchEvent(toggleEv);
+        check("panic popover toggle: re-promotes overlay when page opens a later popover",
+            showCalls > showsBeforeToggle);
+
+        // Dismiss click must not bubble to dialog
+        let parentClicked = false;
+        shDlg.addEventListener("click", () => { parentClicked = true; });
+        ov.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        check("panic dismiss: stopPropagation prevents parent dialog click handler from running",
+            !parentClicked && !sr.getElementById("leakveil-panic-overlay"));
+        pg.dom.window.close();
+    }
+    // 39. Slice 4: pixelate RTL, large-font scaling, 0px & flushDeferredPixelate fail-closed
+    {
+        const drawCalls = [];
+        const fillCalls = [];
+        let throwStyle = false;
+        const pg = makePage(
+            `<p id="rtlP">user@example.com</p><p id="bigP">other@example.com</p><p id="zeroP">zero@example.com</p><p id="errP">err@example.com</p>`,
+            {
+                settings: settingsOf(profile({ mode: "pixelate" })),
+                setupWindow: (win) => {
+                    const origGCS = win.getComputedStyle.bind(win);
+                    win.getComputedStyle = (el) => {
+                        if (throwStyle && el?.id === "errP") throw new Error("style boom");
+                        const cs = origGCS(el);
+                        if (el?.id === "rtlP") {
+                            return new Proxy(cs, { get: (t, p) => (p === "direction" ? "rtl" : p === "fontSize" ? "16px" : Reflect.get(t, p, t)) });
+                        }
+                        if (el?.id === "bigP") {
+                            return new Proxy(cs, { get: (t, p) => (p === "fontSize" ? "72px" : Reflect.get(t, p, t)) });
+                        }
+                        if (el?.id === "zeroP") {
+                            return new Proxy(cs, { get: (t, p) => (p === "fontSize" ? "0px" : Reflect.get(t, p, t)) });
+                        }
+                        return cs;
+                    };
+                    win.HTMLCanvasElement.prototype.getContext = function (type) {
+                        if (type !== "2d") return null;
+                        const canvasRef = this;
+                        return {
+                            font: "", fillStyle: "#000", direction: "ltr", textAlign: "start",
+                            textBaseline: "alphabetic", imageSmoothingEnabled: true,
+                            measureText: (t) => ({ width: (t || "").length * 10 }),
+                            fillRect: () => {},
+                            fillText: function () { fillCalls.push({ direction: this.direction, textAlign: this.textAlign }); },
+                            clearRect: () => {},
+                            drawImage: (_src, _sx, _sy, _sw, _sh, _dx, _dy, dw, dh) => {
+                                drawCalls.push({ targetW: canvasRef.width, dw, dh });
+                            },
+                        };
+                    };
+                },
+            },
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        check("pixelate RTL: sets ctx.direction='rtl' and ctx.textAlign='left'",
+            fillCalls.some((c) => c.direction === "rtl" && c.textAlign === "left"));
+        check("pixelate large font (72px): block divisor scales with fontSize (smallW <= floor(w/35))",
+            drawCalls.some((c) => c.dw >= 2 && c.dw <= 5));
+        check("pixelate 0px fontSize: fails closed to lv-mode-solid",
+            d.querySelector("#zeroP [data-leakveil]")?.classList.contains("lv-mode-solid"));
+        throwStyle = true;
+        await changeSettings(pg, settingsOf(profile({ mode: "pixelate", customWords: ["ErrWord"] })));
+        check("pixelate flushDeferredPixelate: getComputedStyle throw fails closed to lv-mode-solid",
+            d.querySelector("#errP [data-leakveil]")?.classList.contains("lv-mode-solid") &&
+            !d.querySelector("#errP [data-leakveil]")?.classList.contains("lv-mode-pixelate"));
+        pg.dom.window.close();
+    }
+    // 40. Slice 4: removedNodes badge update, loadRemembered async race, Pick Mode & cssPath
+    {
+        let resolveInitialClickblur;
+        const deepHtml = `${"<div>".repeat(14)}<span id="deepTarget">deep</span>${"</div>".repeat(14)}`;
+        const pg = makePage(
+            `<div id="remBox"><p>bye@example.com</p></div>` +
+            `<div id="cbRaceTarget">cb</div>` +
+            `<p id="autoSpanWrap">user@example.com</p>` +
+            deepHtml,
+            {
+                setupWindow: (win) => {
+                    const origGet = win.chrome.storage.local.get;
+                    let firstCb = true;
+                    win.chrome.storage.local.get = async (k) => {
+                        if ((k === CLICKBLUR_KEY || (Array.isArray(k) && k.includes(CLICKBLUR_KEY))) && firstCb) {
+                            firstCb = false;
+                            return new Promise((res) => { resolveInitialClickblur = res; });
+                        }
+                        return origGet(k);
+                    };
+                },
+            },
+        );
+        await sleep(60);
+        const d = pg.window.document;
+
+        // While initial loadRememberedSelectors is in-flight, storage.onChanged delivers newer selector
+        for (const fn of pg.listeners.changed) {
+            fn({ [CLICKBLUR_KEY]: { newValue: { "https://example.test": ["#cbRaceTarget"] } } }, "local");
+        }
+        resolveInitialClickblur({
+            [SETTINGS_KEY]: pg.store[SETTINGS_KEY],
+            [CLICKBLUR_KEY]: { "https://example.test": ["#remBox"] },
+        });
+        await sleep(80);
+        check("loadRememberedSelectors async race: stale get() does not overwrite newer storage.onChanged state",
+            d.getElementById("cbRaceTarget").classList.contains("leakveil-clickblurred") &&
+            !d.getElementById("remBox").classList.contains("leakveil-clickblurred"));
+
+        // Removing masked container triggers badgeUpdate with decremented count
+        const badgeBeforeRem = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").at(-1)?.count;
+        d.getElementById("remBox").remove();
+        await sleep(80);
+        const latestBadge = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").at(-1);
+        check("removedNodes: removing masked container emits decremented badgeUpdate",
+            badgeBeforeRem === 3 && latestBadge?.count === 2 && typeof latestBadge.appliedRevision === "number");
+
+        // Pick Mode: mousedown suppressed, clicking auto-masked span lifts to parent, deep element anchored uniquely
+        send(pg, { type: "leakveil:pickStart" });
+        const mdEv = trusted(new pg.window.MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+        d.getElementById("deepTarget").dispatchEvent(mdEv);
+        check("pick: mousedown suppressed while pickMode is active", mdEv.defaultPrevented === true);
+
+        const autoMaskedSpan = d.querySelector("#autoSpanWrap [data-leakveil]");
+        autoMaskedSpan.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        await sleep(40);
+        check("pick: clicking auto-masked span lifts to parent (#autoSpanWrap), never blurs transient span",
+            !autoMaskedSpan.classList.contains("leakveil-clickblurred") &&
+            d.getElementById("autoSpanWrap").classList.contains("leakveil-clickblurred"));
+
+        // Deep element (>12 levels) without ID gets anchored unique cssPath
+        d.getElementById("deepTarget").removeAttribute("id");
+        send(pg, { type: "leakveil:pickStart" });
+        const deepEl = d.querySelector("div div div div div div div div div div div div div div span");
+        deepEl.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        await sleep(60);
+        const storedList = pg.store[CLICKBLUR_KEY]?.["https://example.test"] || [];
+        const deepSel = storedList.find((s) => s.includes("span") && s.startsWith("body > "));
+        check("pick cssPath: >12-level element anchored to body > ... and matches uniquely",
+            !!deepSel && d.querySelectorAll(deepSel).length === 1 && d.querySelector(deepSel) === deepEl);
+
+        // Explicit { ok: false, reason: "limit" } from background rolls back & does NOT fall back to storage.local
+        let localSetsBefore = 0;
+        const origSet = pg.window.chrome.storage.local.set;
+        pg.window.chrome.storage.local.set = async (obj) => { localSetsBefore++; return origSet(obj); };
+        pg.window.chrome.runtime.sendMessage = async (msg) => {
+            pg.sentMessages.push(msg);
+            if (msg?.type === "leakveil:rememberClickblur") return { ok: false, reason: "limit" };
+            return {};
+        };
+        const rejectEl = d.createElement("aside");
+        rejectEl.id = "rejectEl";
+        d.body.appendChild(rejectEl);
+        send(pg, { type: "leakveil:pickStart" });
+        rejectEl.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true })));
+        await sleep(60);
+        check("rememberSelector: explicit { ok: false } does NOT write directly to storage.local",
+            localSetsBefore === 0 && !(pg.store[CLICKBLUR_KEY]?.["https://example.test"] || []).includes("aside#rejectEl"));
+        pg.dom.window.close();
+    }
+    // 41. Slice 4: applyContextUnblur no-collateral + Shadow DOM, applyManualBlur, email disable un-reveal, injectStyles repair
+    {
+        const pg = makePage(
+            `<div id="wrap"><p id="plain">hello</p><p id="sib">other@example.com</p></div>` +
+            `<div id="shBlurHost"></div>` +
+            `<div id="shLateCtx"></div>` +
+            `<p id="revEmail">rev@example.com</p>`,
+        );
+        await sleep(100);
+        const d = pg.window.document;
+
+        // applyContextUnblur must NOT reveal unrelated sibling auto-masked span
+        const wrap = d.getElementById("wrap");
+        wrap.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        d.getElementById("plain").dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextUnblur" });
+        const sibMask = d.querySelector("#sib [data-leakveil='email']");
+        check("applyContextUnblur: unblurs #wrap without collaterally revealing unrelated sibling auto-mask",
+            !wrap.classList.contains("leakveil-manual-blur") &&
+            !!sibMask && !sibMask.hasAttribute("data-leakveil-revealed"));
+
+        // applyContextUnblur crosses Shadow DOM boundary to unblur blurred shadow host
+        const shHost = d.getElementById("shBlurHost");
+        const sr1 = shHost.attachShadow({ mode: "open" });
+        const srInner = d.createElement("p");
+        srInner.textContent = "inside";
+        sr1.appendChild(srInner);
+        shHost.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        check("shadow host manual-blurred", shHost.classList.contains("leakveil-manual-blur"));
+        srInner.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true })));
+        send(pg, { type: "leakveil:contextUnblur" });
+        check("applyContextUnblur: crosses ShadowRoot boundary to unblur shadow host",
+            !shHost.classList.contains("leakveil-manual-blur"));
+
+        // applyManualBlur injects style & attaches observer on late ShadowRoot
+        const shLate = d.getElementById("shLateCtx");
+        const srLate = shLate.attachShadow({ mode: "open" });
+        const lateSpan = d.createElement("span");
+        lateSpan.textContent = "manual shadow";
+        srLate.appendChild(lateSpan);
+        lateSpan.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true })));
+        send(pg, { type: "leakveil:contextBlur" });
+        check("applyManualBlur: styles late ShadowRoot and blurs target",
+            lateSpan.classList.contains("leakveil-manual-blur") && !!srLate.querySelector("style#leakveil-styles"));
+
+        // Disabling email pattern un-reveals previously Alt+Click-revealed email spans
+        const emailSpan = d.querySelector("#revEmail [data-leakveil='email']");
+        emailSpan.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("setup: email span revealed", emailSpan.getAttribute("data-leakveil-revealed") === "1");
+        await changeSettings(pg, settingsOf(profile({ patterns: { apiKey: true, email: false, phone: true, ip: true, card: true } })));
+        check("disabling email un-reveals previously revealed email spans",
+            d.querySelectorAll("#revEmail [data-leakveil], #revEmail [data-leakveil-revealed]").length === 0 &&
+            d.getElementById("revEmail").textContent === "rev@example.com");
+
+        // injectStyles repairs disabled/emptied stylesheet on DOM mutation
+        const styleEl = d.getElementById("leakveil-styles");
+        styleEl.disabled = true;
+        styleEl.textContent = "";
+        d.body.appendChild(d.createElement("i"));
+        await sleep(40);
+        check("injectStyles: repairs disabled or emptied stylesheet immediately",
+            styleEl.disabled === false && styleEl.textContent.includes(".leakveil-masked"));
+
+        // prerenderingchange re-emits badgeUpdate with initial=true
+        const beforePre = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").length;
+        d.dispatchEvent(new pg.window.Event("prerenderingchange"));
+        const afterPre = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate");
+        check("prerenderingchange: re-emits badgeUpdate with initial=true",
+            afterPre.length > beforePre && afterPre.at(-1)?.initial === true);
+        pg.dom.window.close();
+    }
+
+    // 42. FOUC / document_start / pre-paint masking regressions ---------------
+    // (a) document_start with readyState === "loading" and body === null + streaming chunks + DOMContentLoaded
+    {
+        let docReadyState = "loading";
+        const storageCalls = [];
+        let domErrors = 0;
+        const pg = makePage("", {
+            setupWindow: (win) => {
+                win.addEventListener("error", () => { domErrors++; });
+                win.document.body?.remove();
+                Object.defineProperty(win.document, "readyState", {
+                    get: () => docReadyState,
+                    configurable: true,
+                });
+                const origGet = win.chrome.storage.local.get;
+                win.chrome.storage.local.get = async (k) => {
+                    storageCalls.push(k);
+                    await sleep(15);
+                    return origGet(k);
+                };
+            },
+        });
+        const d = pg.window.document;
+        check("doc_start (a): boot veil immediately added on documentElement",
+            d.documentElement.classList.contains("leakveil-boot-veil"));
+        check("doc_start (a): single batched storage.local.get requests both settings and clickblur",
+            storageCalls.length === 1 &&
+            Array.isArray(storageCalls[0]) &&
+            storageCalls[0].includes(SETTINGS_KEY) &&
+            storageCalls[0].includes(CLICKBLUR_KEY));
+
+        await sleep(35);
+        check("doc_start (a): init completes with body === null without errors and lifts boot veil",
+            d.body === null && domErrors === 0 && !d.documentElement.classList.contains("leakveil-boot-veil"));
+
+        // Stream Chunk 1 while readyState === "loading"
+        const body = d.createElement("body");
+        const p1 = d.createElement("p");
+        p1.id = "c1";
+        p1.textContent = `key ${FAKE_STRIPE_KEY}`;
+        body.appendChild(p1);
+        d.documentElement.appendChild(body);
+        await Promise.resolve();
+        await Promise.resolve();
+        check("doc_start (a): Chunk 1 masked synchronously while readyState is still loading",
+            docReadyState === "loading" && !!d.querySelector("#c1 [data-leakveil='apiKey']"));
+
+        // Stream Chunk 2 + settle debounced badge, then fire DOMContentLoaded
+        const p2 = d.createElement("p");
+        p2.id = "c2";
+        p2.textContent = "stream@example.com";
+        body.appendChild(p2);
+        await sleep(50);
+        const badgesBeforeDcl = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate").length;
+        docReadyState = "interactive";
+        d.dispatchEvent(new pg.window.Event("DOMContentLoaded"));
+        const badgesAfterDcl = pg.sentMessages.filter((m) => m?.type === "leakveil:badgeUpdate");
+        check("doc_start (a): DOMContentLoaded catch-up masks Chunk 2, ensures veil lifted, and forces fresh badgeUpdate",
+            !!d.querySelector("#c2 [data-leakveil='email']") &&
+            !d.documentElement.classList.contains("leakveil-boot-veil") &&
+            badgesAfterDcl.length > badgesBeforeDcl &&
+            badgesAfterDcl.at(-1)?.count === 2);
+        pg.dom.window.close();
+    }
+    // (b) Paused site & disabled profile lift boot veil immediately without masking
+    {
+        const sPaused = settingsOf(profile());
+        sPaused.pausedHosts = ["example.test"];
+        const pgPaused = makePage(`<div id="cb">keep</div><p>user@example.com</p>`, {
+            settings: sPaused,
+            storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#cb"] } },
+        });
+        check("doc_start (b1): paused site starts with boot veil",
+            pgPaused.window.document.documentElement.classList.contains("leakveil-boot-veil"));
+        await sleep(30);
+        check("doc_start (b1): paused site lifts boot veil immediately (<250ms) without masking",
+            !pgPaused.window.document.documentElement.classList.contains("leakveil-boot-veil") &&
+            pgPaused.window.document.querySelectorAll("[data-leakveil]").length === 0 &&
+            !pgPaused.window.document.getElementById("cb").classList.contains("leakveil-clickblurred"));
+        pgPaused.dom.window.close();
+
+        const pgDis = makePage(`<p>user@example.com</p>`, {
+            settings: settingsOf(profile({ enabled: false })),
+        });
+        check("doc_start (b2): disabled profile starts with boot veil",
+            pgDis.window.document.documentElement.classList.contains("leakveil-boot-veil"));
+        await sleep(30);
+        check("doc_start (b2): disabled profile lifts boot veil immediately (<250ms) without masking",
+            !pgDis.window.document.documentElement.classList.contains("leakveil-boot-veil") &&
+            pgDis.window.document.querySelectorAll("[data-leakveil]").length === 0);
+        pgDis.dom.window.close();
+    }
+    // (c) Fail-open 250ms watchdog lifts boot veil if storage stalls
+    {
+        const pg = makePage(`<p>user@example.com</p>`, {
+            setupWindow: (win) => {
+                win.chrome.storage.local.get = () => new Promise(() => {}); // never resolves
+            },
+        });
+        const htmlEl = pg.window.document.documentElement;
+        check("doc_start (c): boot veil active immediately when storage stalls",
+            htmlEl.classList.contains("leakveil-boot-veil"));
+        await sleep(100);
+        check("doc_start (c): boot veil still active at 100ms before 250ms watchdog",
+            htmlEl.classList.contains("leakveil-boot-veil"));
+        await sleep(230);
+        check("doc_start (c): 250ms fail-open watchdog removes boot veil on storage stall",
+            !htmlEl.classList.contains("leakveil-boot-veil"));
+        pg.dom.window.close();
+    }
+    // (d) Dynamic SPA insertion is masked synchronously in microtask turn before any 16ms/60ms timer
+    {
+        const pg = makePage(`<div id="spaHost"></div>`);
+        await sleep(60);
+        const d = pg.window.document;
+        const heldTimers = [];
+        const origSetTimeout = pg.window.setTimeout;
+        pg.window.setTimeout = (fn, ms = 0, ...args) => {
+            if (ms >= 10) {
+                heldTimers.push({ fn, ms, args });
+                return heldTimers.length;
+            }
+            return origSetTimeout(fn, ms, ...args);
+        };
+        const p = d.createElement("p");
+        p.id = "spaAdded";
+        p.textContent = FAKE_STRIPE_SPA_KEY;
+        d.getElementById("spaHost").appendChild(p);
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((r) => queueMicrotask(r));
+        const span = d.querySelector("#spaAdded [data-leakveil='apiKey']");
+        check("doc_start (d): SPA dynamic secret masked synchronously in microtask turn before any timer fires",
+            !!span && span.classList.contains("lv-mode-blur"));
+        pg.dom.window.close();
+    }
+    // (e) pixelate mode applies fail-closed lv-mode-solid before requestAnimationFrame completes
+    {
+        const rafCallbacks = [];
+        const pg = makePage(`<p id="initPix">pix@example.com</p>`, {
+            settings: settingsOf(profile({ mode: "pixelate" })),
+            setupWindow: (win) => {
+                win.requestAnimationFrame = (cb) => {
+                    rafCallbacks.push(cb);
+                    return rafCallbacks.length;
+                };
+                win.cancelAnimationFrame = () => {};
+                win.HTMLCanvasElement.prototype.getContext = function (type) {
+                    if (type !== "2d") return null;
+                    return {
+                        font: "", fillStyle: "#000", direction: "ltr", textAlign: "start",
+                        textBaseline: "alphabetic", imageSmoothingEnabled: true,
+                        measureText: (t) => ({ width: (t || "").length * 8 }),
+                        fillRect: () => {}, fillText: () => {}, clearRect: () => {}, drawImage: () => {},
+                    };
+                };
+            },
+        });
+        await sleep(30);
+        const d = pg.window.document;
+        const s1 = d.querySelector("#initPix [data-leakveil='email']");
+        check("doc_start (e): initial pixelate uses fail-closed lv-mode-solid before rAF runs",
+            !!s1 && s1.classList.contains("lv-mode-solid") &&
+            !s1.classList.contains("lv-mode-pixelate") &&
+            !s1.querySelector("canvas") &&
+            rafCallbacks.length >= 1);
+
+        const dynP = d.createElement("p");
+        dynP.id = "dynPix";
+        dynP.textContent = "dynpix@example.com";
+        d.body.appendChild(dynP);
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((r) => queueMicrotask(r));
+        const s2 = d.querySelector("#dynPix [data-leakveil='email']");
+        check("doc_start (e): dynamic pixelate uses fail-closed lv-mode-solid before rAF runs",
+            !!s2 && s2.classList.contains("lv-mode-solid") &&
+            !s2.classList.contains("lv-mode-pixelate") &&
+            !s2.querySelector("canvas"));
+
+        while (rafCallbacks.length) {
+            const cb = rafCallbacks.shift();
+            cb(16);
+        }
+        check("doc_start (e): rAF swaps both spans from lv-mode-solid to lv-mode-pixelate with canvas",
+            s1.classList.contains("lv-mode-pixelate") && !s1.classList.contains("lv-mode-solid") &&
+            !!s1.querySelector("canvas") && s1.textContent === "" &&
+            s2.classList.contains("lv-mode-pixelate") && !s2.classList.contains("lv-mode-solid") &&
+            !!s2.querySelector("canvas") && s2.textContent === "");
+        pg.dom.window.close();
+    }
+
+    console.log(`\n${passed} passed, ${failed} failed`);
+    if (failed) { console.error("Failures:", failures.join(" | ")); process.exit(1); }
+    process.exit(0);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

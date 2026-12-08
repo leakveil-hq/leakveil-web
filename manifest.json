@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "LeakVeil Web",
+  "version": "1.0.0",
+  "minimum_chrome_version": "102",
+  "description": "Mask secrets in screen recordings: auto-detect and blur API keys, emails, phones, IPs, cards and custom words. Runs fully offline.",
+  "permissions": [
+    "storage",
+    "contextMenus"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LeakVeil Web"
+  },
+  "options_page": "options.html",
+  "commands": {
+    "panic-blur": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+X",
+        "mac": "Command+Shift+X"
+      },
+      "description": "Panic: instantly cover the whole page"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

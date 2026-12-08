@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>LeakVeil Web</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    width: 316px;
+    margin: 0;
+    font: 13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif;
+    background: #0d1117;
+    color: #e6edf3;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px; border-bottom: 1px solid #21262d;
+  }
+  header img { width: 20px; height: 20px; flex-shrink: 0; }
+  .brand { font-size: 14px; font-weight: 600; color: #f0f4f8; }
+  .brand-accent { color: #14b8a6; font-weight: 700; }
+  .brand-sub { color: #9da7b3; font-weight: 400; font-size: 12px; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; gap: 8px; }
+  .row label { color: #9da7b3; white-space: nowrap; flex-shrink: 0; }
+  #pauseSiteLabel { white-space: normal; flex-shrink: 1; min-width: 0; overflow-wrap: anywhere; }
+  select, button {
+    background: #161b22; color: #e6edf3;
+    border: 1px solid #636c76; border-radius: 6px;
+    padding: 5px 8px; font: inherit; cursor: pointer;
+  }
+  select {
+    max-width: 188px; min-width: 0;
+    text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+  }
+  button:hover:not(:disabled), select:hover:not(:disabled) { border-color: #14b8a6; }
+  select:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
+  select:focus-visible, button:focus-visible, .switch input:focus-visible + .slider {
+    outline: 2px solid #14b8a6;
+    outline-offset: 2px;
+  }
+  button.primary { background: #0f766e; border-color: #0f766e; color: #ffffff; flex: 1; }
+  button.primary:hover:not(:disabled) { background: #115e59; border-color: #14b8a6; }
+  .switch { position: relative; display: inline-block; width: 36px; height: 20px; cursor: pointer; flex-shrink: 0; }
+  .switch input {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    margin: 0; opacity: 0; cursor: pointer; z-index: 1;
+  }
+  .switch input:disabled { cursor: not-allowed; }
+  .switch input:disabled + .slider { opacity: 0.5; cursor: not-allowed; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 20px;
+    background: #636c76; transition: .15s;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 14px; height: 14px;
+    left: 3px; top: 3px; border-radius: 50%;
+    background: #f0f4f8; transition: .15s;
+  }
+  .switch input:checked + .slider { background: #0f766e; }
+  .switch input:checked + .slider::before { transform: translateX(16px); }
+  .stats {
+    padding: 8px 12px; color: #9da7b3; font-size: 12px;
+    border-top: 1px solid #21262d; min-width: 0; overflow-wrap: anywhere;
+  }
+  .stats.stats-error { color: #f85149; }
+  .hint { padding: 8px 12px; color: #9da7b3; font-size: 11px; }
+  kbd {
+    background: #21262d; color: #9da7b3; border: 1px solid #636c76; border-bottom-width: 2px;
+    border-radius: 4px; padding: 0 4px; font: 11px monospace;
+  }
+  .actions { display: flex; gap: 8px; padding: 8px 12px; }
+  @media (prefers-reduced-motion: reduce) {
+    .slider, .slider::before { transition: none; }
+  }
+  @media (forced-colors: active) {
+    select, button { border: 1px solid ButtonText; }
+    button.primary { background: Highlight; color: HighlightText; border-color: Highlight; forced-color-adjust: none; }
+    .slider { border: 1px solid ButtonText; background: Canvas; forced-color-adjust: none; }
+    .slider::before { background: ButtonText; }
+    .switch input:checked + .slider { background: Highlight; border-color: Highlight; }
+    .switch input:checked + .slider::before { background: HighlightText; }
+  }
+</style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="" width="20" height="20" />
+    <b class="brand">Leak<span class="brand-accent">Veil</span> <span class="brand-sub">Web</span></b>
+  </header>
+
+  <div class="row">
+    <label for="enabled">Masking on this profile</label>
+    <span class="switch">
+      <input type="checkbox" id="enabled" role="switch" disabled />
+      <span class="slider" aria-hidden="true"></span>
+    </span>
+  </div>
+
+  <div class="row">
+    <label for="pauseSite" id="pauseSiteLabel">Pause on this site</label>
+    <span class="switch">
+      <input type="checkbox" id="pauseSite" role="switch" disabled />
+      <span class="slider" aria-hidden="true"></span>
+    </span>
+  </div>
+
+  <div class="row">
+    <label for="profile">Profile</label>
+    <select id="profile" disabled></select>
+  </div>
+
+  <div class="row">
+    <label for="mode">Mask style</label>
+    <select id="mode" disabled>
+      <option value="blur">Blur (visual)</option>
+      <option value="pixelate">Pixelate (visual)</option>
+      <option value="solid">Solid cover (recommended)</option>
+      <option value="fake">Fake text</option>
+    </select>
+  </div>
+
+  <div class="actions">
+    <button id="pick" class="primary" type="button" disabled>Click-to-blur an element</button>
+    <button id="options" type="button" disabled>Settings</button>
+  </div>
+  <div class="actions" style="padding-top: 0;">
+    <button id="resetOverrides" type="button" style="width: 100%;" disabled>Reset page overrides</button>
+  </div>
+
+  <div class="stats" id="stats" role="status" aria-live="polite" aria-atomic="true">Checking page…</div>
+  <div class="hint" id="hint">Panic: <span id="panicShortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd></span> · Peek: <kbd id="peekKey">Alt</kbd>+<kbd>Click</kbd>. Right-click any element to blur. 100% local.</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

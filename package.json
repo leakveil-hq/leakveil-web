@@ -1,0 +1,26 @@
+{
+  "name": "leakveil-web",
+  "version": "1.0.0",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only test harness for LeakVeil Web. The extension itself has zero dependencies.",
+  "homepage": "https://github.com/leakveil-hq/leakveil-web#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leakveil-hq/leakveil-web.git"
+  },
+  "bugs": {
+    "url": "https://github.com/leakveil-hq/leakveil-web/issues"
+  },
+  "engines": {
+    "node": ">=20.15.0"
+  },
+  "scripts": {
+    "test": "node tests/detectors.test.mjs && node tests/manifest.test.mjs && node tests/dom.test.mjs && node tests/background.test.mjs && node tests/settings.test.mjs && node tests/options.test.mjs && node tests/popup.test.mjs",
+    "package": "node scripts/package-store.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^24.0.0"
+  }
+}
