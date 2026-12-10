@@ -24,16 +24,6 @@ const DEFAULT_SETTINGS = {
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_MODES = new Set(["blur", "pixelate", "solid", "fake"]);
 const PATTERN_KEYS = ["apiKey", "email", "phone", "ip", "card"];
-const TRACKED_FIELDS = [
-    "enabled",
-    "mode",
-    "patterns.apiKey",
-    "patterns.email",
-    "patterns.phone",
-    "patterns.ip",
-    "patterns.card",
-    "customWords",
-];
 function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -238,6 +228,44 @@ let idFallbackSeq = 0;
 const dirtyFields = new Map();
 const rawCustomWordsDraft = new Map();
 const inFlightSaveFields = new Map();
+const confirmStates = new WeakMap();
+function updateDirtyIndicator() {
+    const el = $("dirtyNotice");
+    if (!el)
+        return;
+    el.hidden = !hasUnsavedChanges();
+}
+function resetConfirmState(btn) {
+    if (!btn)
+        return;
+    const st = confirmStates.get(btn);
+    if (!st)
+        return;
+    clearTimeout(st.timer);
+    btn.textContent = st.defaultText;
+    if (st.defaultAriaLabel === null)
+        btn.removeAttribute("aria-label");
+    else
+        btn.setAttribute("aria-label", st.defaultAriaLabel);
+    confirmStates.delete(btn);
+}
+function armOrConfirm(btn, confirmLabel, confirmAriaLabel, onConfirm) {
+    if (!btn || btn.disabled)
+        return;
+    if (confirmStates.has(btn)) {
+        resetConfirmState(btn);
+        void onConfirm();
+        return;
+    }
+    const defaultText = btn.textContent;
+    const defaultAriaLabel = btn.getAttribute("aria-label");
+    btn.textContent = confirmLabel;
+    if (confirmAriaLabel)
+        btn.setAttribute("aria-label", confirmAriaLabel);
+    const timer = setTimeout(() => resetConfirmState(btn), 4000);
+    confirmStates.set(btn, { timer, defaultText, defaultAriaLabel });
+    btn.addEventListener("blur", () => resetConfirmState(btn), { once: true });
+}
 function enqueueStorageOp(fn) {
     const run = storageQueue.then(fn);
     storageQueue = run.catch(() => { });
@@ -361,6 +389,7 @@ function markFieldDirty(pid, field) {
     }
     const seq = ++globalEditSeq;
     map.set(field, seq);
+    updateDirtyIndicator();
     return seq;
 }
 function clearFieldDirty(pid, field) {
@@ -372,6 +401,7 @@ function clearFieldDirty(pid, field) {
     }
     if (field === "customWords")
         rawCustomWordsDraft.delete(pid);
+    updateDirtyIndicator();
 }
 function syncFieldDirty(pid, field, nextVal, { forceBump = false } = {}) {
     const prof = hasOwn(settings.profiles, pid) ? settings.profiles[pid] : null;
@@ -422,6 +452,7 @@ function reconcileSettingsWithSaved(nextSaved) {
     if (activeProfileDirty && hasOwn(nextWorking.profiles, currentId)) {
         nextWorking.activeProfileId = currentId;
     }
+    updateDirtyIndicator();
     return nextWorking;
 }
 function renderProfiles() {
@@ -437,8 +468,11 @@ function renderProfiles() {
         sel.appendChild(o);
     }
     const delBtn = $("deleteProfile");
-    if (delBtn)
+    if (delBtn) {
         delBtn.disabled = ids.length <= 1;
+        if (delBtn.disabled)
+            resetConfirmState(delBtn);
+    }
 }
 function renderPausedHosts(focusHint = null) {
     const container = $("pausedHostsList");
@@ -506,6 +540,7 @@ function renderClickblur(focusHint = null) {
         return;
     const shouldRestoreFocus = Boolean(focusHint) &&
         (container.contains(document.activeElement) || !document.activeElement || document.activeElement === document.body);
+    resetConfirmState($("clearAllClickblur"));
     container.textContent = "";
     const origins = Object.keys(clickblurMap).sort();
     if (!origins.length) {
@@ -528,7 +563,7 @@ function renderClickblur(focusHint = null) {
     clearAllBtn.className = "danger btn-sm";
     clearAllBtn.textContent = "Clear all";
     clearAllBtn.setAttribute("aria-label", "Clear all saved click-to-blur elements");
-    clearAllBtn.addEventListener("click", () => void clearAllClickblur());
+    clearAllBtn.addEventListener("click", () => armOrConfirm(clearAllBtn, "Confirm clear all?", "Confirm clear all? Clear all saved click-to-blur elements", clearAllClickblur));
     header.append(summary, clearAllBtn);
     container.appendChild(header);
     const clearSiteButtons = [];
@@ -550,7 +585,7 @@ function renderClickblur(focusHint = null) {
         clearSiteBtn.type = "button";
         clearSiteBtn.className = "danger btn-sm";
         clearSiteBtn.textContent = "Clear site";
-        clearSiteBtn.setAttribute("aria-label", `Clear all click-to-blur elements for ${origin}`);
+        clearSiteBtn.setAttribute("aria-label", `Clear site: all click-to-blur elements for ${origin}`);
         clearSiteBtn.addEventListener("click", () => void clearClickblurOrigin(origin, siteIdx));
         clearSiteButtons.push(clearSiteBtn);
         groupHeader.append(originEl, clearSiteBtn);
@@ -822,6 +857,7 @@ function save() {
             renderProfiles();
             renderProfile({ preserveDirty: true });
             renderPausedHosts();
+            updateDirtyIndicator();
             clearError();
             clearProfileError();
             const notes = [];
@@ -921,6 +957,7 @@ function addProfile() {
             renderProfiles();
             renderProfile();
             renderPausedHosts();
+            updateDirtyIndicator();
             showSaved();
         }
         catch {
@@ -970,10 +1007,60 @@ function deleteProfile() {
             renderProfiles();
             renderProfile({ preserveDirty: true });
             renderPausedHosts();
+            updateDirtyIndicator();
             showSaved();
         }
         catch {
             showError("Could not delete profile from local storage.");
+        }
+    });
+}
+function switchActiveProfile(nextId) {
+    const seq = ++activeProfileEditSeq;
+    inFlightActiveSave = true;
+    return enqueueStorageOp(async () => {
+        try {
+            const res = await chrome.storage.local.get(SETTINGS_KEY);
+            const rawLatest = res && hasOwn(res, SETTINGS_KEY) ? res[SETTINGS_KEY] : undefined;
+            const base = normalizeSettings(rawLatest);
+            if (!hasOwn(base.profiles, nextId)) {
+                savedSettings = structuredClone(base);
+                settings = reconcileSettingsWithSaved(savedSettings);
+                if (!hasOwn(settings.profiles, currentId))
+                    currentId = settings.activeProfileId;
+                inFlightActiveSave = false;
+                renderProfiles();
+                renderProfile({ preserveDirty: true });
+                updateDirtyIndicator();
+                return;
+            }
+            const nextToSave = structuredClone(base);
+            nextToSave.activeProfileId = nextId;
+            nextToSave.revision = Math.max(safeRevision(savedSettings?.revision), safeRevision(base.revision)) + 1;
+            await chrome.storage.local.set({ [SETTINGS_KEY]: nextToSave });
+            savedSettings = structuredClone(nextToSave);
+            inFlightActiveSave = false;
+            if (activeProfileEditSeq === seq || currentId === savedSettings.activeProfileId) {
+                activeProfileDirty = false;
+            }
+            settings = reconcileSettingsWithSaved(savedSettings);
+            if (!hasOwn(settings.profiles, currentId))
+                currentId = settings.activeProfileId;
+            renderProfiles();
+            renderProfile({ preserveDirty: true });
+            renderPausedHosts();
+            updateDirtyIndicator();
+            clearError();
+            clearProfileError();
+            showSaved("Active profile switched locally.");
+        }
+        catch {
+            inFlightActiveSave = false;
+            if (currentId !== savedSettings?.activeProfileId) {
+                activeProfileDirty = true;
+            }
+            updateDirtyIndicator();
+            showError("Could not switch active profile in local storage.");
         }
     });
 }
@@ -1018,6 +1105,7 @@ async function main() {
     renderProfile();
     renderPausedHosts();
     renderClickblur();
+    updateDirtyIndicator();
     if (settingsLoadFailed) {
         setProfileControlsDisabled(true);
         showError("Could not load settings from local storage. Reload this page before making changes.");
@@ -1044,6 +1132,7 @@ async function main() {
                 renderProfile({ preserveDirty: true });
             }
             renderPausedHosts();
+            updateDirtyIndicator();
         }
         if (hasOwn(changes, CLICKBLUR_KEY)) {
             clickblurMap = normalizeClickblur(changes[CLICKBLUR_KEY].newValue);
@@ -1094,12 +1183,23 @@ async function main() {
         }
     });
     $("profileSelect").addEventListener("change", () => {
+        const prevId = currentId;
         collect();
+        const prevDirty = hasAnyDirtyField(prevId);
         const nextId = $("profileSelect").value;
         if (!hasOwn(settings.profiles, nextId))
             return;
+        resetConfirmState($("deleteProfile"));
         currentId = nextId;
         settings.activeProfileId = currentId;
+        clearProfileError();
+        renderProfile();
+        if (!prevDirty && !hasUnsavedChanges() && currentId !== savedSettings.activeProfileId) {
+            activeProfileDirty = false;
+            updateDirtyIndicator();
+            void switchActiveProfile(currentId);
+            return;
+        }
         activeProfileEditSeq++;
         if (currentId === savedSettings.activeProfileId && !inFlightActiveSave) {
             activeProfileDirty = false;
@@ -1107,8 +1207,7 @@ async function main() {
         else {
             activeProfileDirty = true;
         }
-        clearProfileError();
-        renderProfile();
+        updateDirtyIndicator();
     });
     $("newProfileName").addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
@@ -1118,7 +1217,7 @@ async function main() {
     });
     $("newProfileName").addEventListener("input", () => clearProfileError());
     $("addProfile").addEventListener("click", () => void addProfile());
-    $("deleteProfile").addEventListener("click", () => void deleteProfile());
+    $("deleteProfile").addEventListener("click", () => armOrConfirm($("deleteProfile"), "Confirm delete?", null, deleteProfile));
     $("save").addEventListener("click", () => void save());
     window.addEventListener("beforeunload", (e) => {
         if (hasUnsavedChanges()) {

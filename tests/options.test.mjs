@@ -9,10 +9,15 @@
  * Run:  node tests/options.test.mjs
  */
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { JSDOM, VirtualConsole } from "jsdom";
 
+const OPTIONS_JS_PATH = path.resolve(fileURLToPath(new URL("../options.js", import.meta.url)));
 const html = readFileSync(new URL("../options.html", import.meta.url), "utf8");
-const src = readFileSync(new URL("../options.js", import.meta.url), "utf8");
+const src = readFileSync(OPTIONS_JS_PATH, "utf8");
+const optionsScript = new vm.Script(src, { filename: OPTIONS_JS_PATH });
 const SETTINGS_KEY = "leakveil:settings";
 const CLICKBLUR_KEY = "leakveil:clickblur";
 
@@ -104,7 +109,7 @@ function makePage(settings, clickblur = {}, opts = {}) {
             },
         },
     };
-    window.eval(src);
+    optionsScript.runInContext(dom.getInternalVMContext());
     return { dom, window, store, changeListeners, sentMessages, vcErrors, getSetCalls: () => setCalls };
 }
 
@@ -351,11 +356,23 @@ async function ready(window) {
         await sleep(80);
         check("repeating randomUUID collision handled cleanly", Object.keys(store[SETTINGS_KEY].profiles).length === 3 && uuidCalls >= 2);
 
-        // Delete active profile switches cleanly and re-enables/disables delete button properly
-        d.getElementById("deleteProfile").click();
+        // Two-step inline delete confirmation: 1st click arms, blur resets, 2 clicks deletes
+        const delBtn = d.getElementById("deleteProfile");
+        delBtn.focus();
+        delBtn.click();
+        await sleep(30);
+        check("deleteProfile 1st click asks for confirmation without deleting",
+            delBtn.textContent === "Confirm delete?" &&
+            Object.keys(store[SETTINGS_KEY].profiles).length === 3);
+        delBtn.dispatchEvent(new window.Event("blur"));
+        check("deleteProfile blur resets confirmation label", delBtn.textContent === "Delete");
+
+        delBtn.click();
+        delBtn.click();
         await sleep(80);
-        check("deleteProfile removes active profile and preserves remaining dirty draft",
-            Object.keys(store[SETTINGS_KEY].profiles).length === 2);
+        check("deleteProfile 2nd click removes active profile and preserves remaining dirty draft",
+            Object.keys(store[SETTINGS_KEY].profiles).length === 2 &&
+            delBtn.textContent === "Delete");
         d.getElementById("profileSelect").value = "default";
         d.getElementById("profileSelect").dispatchEvent(new window.Event("change"));
         check("dirty draft on 'default' survived Add/Delete cycle",
@@ -515,20 +532,26 @@ async function ready(window) {
             store[CLICKBLUR_KEY]["https://app.example"].length === 2 &&
             cbContainer.contains(d.activeElement) && d.activeElement.tagName === "BUTTON");
 
-        // Clear site
-        const clearAppBtn = cbContainer.querySelector('button[aria-label="Clear all click-to-blur elements for https://app.example"]');
+        // Clear site (WCAG 2.5.3 label-content-name-mismatch: aria-label begins with 'Clear site')
+        const clearAppBtn = cbContainer.querySelector('button[aria-label="Clear site: all click-to-blur elements for https://app.example"]');
         clearAppBtn.focus();
         clearAppBtn.click();
         await sleep(60);
         check("clickblur: Clear site deletes origin and restores focus to remaining Clear site button",
             !Object.prototype.hasOwnProperty.call(store[CLICKBLUR_KEY], "https://app.example") &&
-            d.activeElement?.getAttribute("aria-label") === "Clear all click-to-blur elements for https://docs.example");
+            d.activeElement?.getAttribute("aria-label") === "Clear site: all click-to-blur elements for https://docs.example");
 
-        // Clear all
-        d.getElementById("clearAllClickblur").focus();
-        d.getElementById("clearAllClickblur").click();
+        // Clear all (two-step inline confirmation)
+        const clearAllBtn = d.getElementById("clearAllClickblur");
+        clearAllBtn.focus();
+        clearAllBtn.click();
+        await sleep(30);
+        check("clickblur: Clear all 1st click arms confirmation without clearing storage",
+            clearAllBtn.textContent === "Confirm clear all?" &&
+            Object.keys(store[CLICKBLUR_KEY]).length === 1);
+        clearAllBtn.click();
         await sleep(60);
-        check("clickblur: Clear all empties storage and moves focus to #clickblurHeading",
+        check("clickblur: Clear all 2nd click empties storage and moves focus to #clickblurHeading",
             Object.keys(store[CLICKBLUR_KEY]).length === 0 &&
             d.activeElement === d.getElementById("clickblurHeading"));
 
@@ -634,6 +657,92 @@ async function ready(window) {
             savedMsg.includes("1 too long") &&
             savedMsg.includes("1 invalid"));
         check("no VirtualConsole errors (test 11)", vcErrors.length === 0);
+    }
+    finally { dom.window.close(); }
+}
+
+// --- 12. Batch 3: Solid cover label, clean switch persist, dirtyNotice, RTL & footer ---
+{
+    const { dom, window, store, vcErrors } = makePage({
+        version: 1,
+        activeProfileId: "default",
+        revision: 4,
+        profiles: {
+            default: profile({ name: "Default", mode: "solid" }),
+            work: profile({ name: "Work", mode: "fake" }),
+        },
+    });
+    try {
+        await ready(window);
+        const d = window.document;
+        const modeOpts = Array.from(d.querySelectorAll("#profileMode option")).map((o) => ({ value: o.value, text: o.textContent }));
+        check("Batch 3 options mode labels: Solid cover first without (recommended)",
+            JSON.stringify(modeOpts) === JSON.stringify([
+                { value: "solid", text: "Solid cover" },
+                { value: "blur", text: "Blur (visual)" },
+                { value: "pixelate", text: "Pixelate (visual)" },
+                { value: "fake", text: "Fake text" },
+            ]) && !html.includes("(recommended)"));
+
+        const dirtyEl = d.getElementById("dirtyNotice");
+        check("Batch 3 #dirtyNotice starts hidden when clean", dirtyEl.hidden === true && dirtyEl.textContent === "Unsaved changes");
+
+        // Clean profile switch persists immediately and bumps revision
+        d.getElementById("profileSelect").value = "work";
+        d.getElementById("profileSelect").dispatchEvent(new window.Event("change"));
+        await sleep(80);
+        check("Batch 3 clean profile switch persists activeProfileId, bumps revision, confirms, and stays clean",
+            store[SETTINGS_KEY].activeProfileId === "work" &&
+            store[SETTINGS_KEY].revision === 5 &&
+            d.getElementById("saved").textContent === "Active profile switched locally." &&
+            dirtyEl.hidden === true);
+
+        // Editing mode/pattern/customWords reveals #dirtyNotice; switching while dirty keeps #dirtyNotice visible without saving
+        d.getElementById("profileMode").value = "blur";
+        d.getElementById("profileMode").dispatchEvent(new window.Event("change"));
+        check("Batch 3 editing #profileMode shows #dirtyNotice", dirtyEl.hidden === false);
+
+        d.getElementById("profileSelect").value = "default";
+        d.getElementById("profileSelect").dispatchEvent(new window.Event("change"));
+        await sleep(60);
+        check("Batch 3 switching while dirty keeps #dirtyNotice visible and does not persist activeProfileId",
+            dirtyEl.hidden === false &&
+            store[SETTINGS_KEY].activeProfileId === "work");
+
+        // Saving hides #dirtyNotice
+        d.getElementById("save").click();
+        await sleep(80);
+        check("Batch 3 saving hides #dirtyNotice and commits switched profile + edits",
+            dirtyEl.hidden === true &&
+            store[SETTINGS_KEY].activeProfileId === "default" &&
+            store[SETTINGS_KEY].profiles.work.mode === "blur");
+
+        // Editing pattern checkbox & customWords reveals #dirtyNotice
+        const cb = d.querySelector('#patternChecks input[data-kind="email"]');
+        cb.checked = false;
+        cb.dispatchEvent(new window.Event("change"));
+        check("Batch 3 editing pattern checkbox shows #dirtyNotice", dirtyEl.hidden === false);
+        cb.checked = true;
+        cb.dispatchEvent(new window.Event("change"));
+        check("Batch 3 reverting pattern checkbox hides #dirtyNotice", dirtyEl.hidden === true);
+
+        d.getElementById("customWords").value = "acme-secret";
+        d.getElementById("customWords").dispatchEvent(new window.Event("input"));
+        check("Batch 3 editing #customWords shows #dirtyNotice", dirtyEl.hidden === false);
+        d.getElementById("save").click();
+        await sleep(80);
+        check("Batch 3 saving customWords hides #dirtyNotice", dirtyEl.hidden === true);
+
+        // RTL CSS & WCAG 2.1 AA checks + GPL footer
+        check("Batch 3 options.html RTL fixes (margin-inline-end, bidi isolate) & #dirtyNotice contrast & GPL footer",
+            html.includes("margin-inline-end: 14px;") &&
+            !html.includes("margin-right: 14px") &&
+            /\.item-text\s*\{[^}]*direction:\s*ltr;\s*unicode-bidi:\s*isolate;/.test(html) &&
+            /\.site-origin\s*\{[^}]*direction:\s*ltr;\s*unicode-bidi:\s*isolate;/.test(html) &&
+            contrastRatio("#f0b429", "#0d1117") >= 4.5 &&
+            contrastRatio("#9da7b3", "#0d1117") >= 4.5 &&
+            d.querySelector("footer.legal-footer")?.textContent === "LeakVeil Web v1.0.1 · GNU GPL-3.0-only · 100% local");
+        check("no VirtualConsole errors (test 12)", vcErrors.length === 0);
     }
     finally { dom.window.close(); }
 }

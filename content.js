@@ -3997,7 +3997,17 @@ function onDocumentKeyDown(e) {
         teardownInvalidatedContext();
         return;
     }
-    if (!e.isTrusted || e.key !== "Escape" || pickMode || panicOn || e.defaultPrevented)
+    if (!e.isTrusted)
+        return;
+    if (panicOn && e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (panicOverlayEl && panicOverlayEl.isConnected) {
+            try { panicOverlayEl.focus?.({ preventScroll: true }); } catch (_) { /* ignore */ }
+        }
+        return;
+    }
+    if (e.key !== "Escape" || pickMode || panicOn || e.defaultPrevented)
         return;
     try {
         if (refreshOpenModalDialogs().length > 0 || document.querySelector('dialog[open], [aria-modal="true"]'))
@@ -4260,6 +4270,7 @@ function resetAllPageOverrides() {
 // ------------------------------------------------------------------ panic ----
 let panicOn = false;
 let panicOverlayEl = null; // private reference: a page-owned element with the same id must not count as ours
+let panicPreviousFocus = null;
 let openModalDialogs = [];
 const PANIC_STYLES = {
     position: "fixed", inset: "0", "z-index": "2147483647",
@@ -4360,6 +4371,12 @@ function showPanicOverlay() {
     if (!mount)
         return null;
     try {
+        if (!panicPreviousFocus && document.activeElement &&
+            document.activeElement !== document.body &&
+            document.activeElement !== document.documentElement &&
+            document.activeElement !== panicOverlayEl) {
+            panicPreviousFocus = document.activeElement;
+        }
         if (document.activeElement && typeof document.activeElement.blur === "function")
             document.activeElement.blur();
     }
@@ -4368,7 +4385,8 @@ function showPanicOverlay() {
     el.id = PANIC_OVERLAY_ID;
     el.setAttribute("role", "dialog");
     el.setAttribute("aria-modal", "true");
-    el.setAttribute("tabindex", "-1");
+    el.setAttribute("aria-label", "LeakVeil panic screen cover. Click or press Ctrl+Shift+X to dismiss.");
+    el.tabIndex = -1;
     el.textContent = "LeakVeil panic mode - press panic shortcut or click to dismiss";
     applyPanicStyles(el);
     el.addEventListener("click", (e) => {
@@ -4434,6 +4452,12 @@ function togglePanic(force) {
         });
         panicOverlayEl = null;
         takeObserverRecords();
+        const prevFocus = panicPreviousFocus;
+        panicPreviousFocus = null;
+        if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function" &&
+            !isOwnedProtected(prevFocus) && prevFocus !== document.body) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+        }
     }
 }
 function syncPanicOverlay() {
@@ -5130,6 +5154,7 @@ function teardownInvalidatedContext() {
         /* context already gone */
     }
     togglePanic(false);
+    panicPreviousFocus = null;
     restoreAttributesIn(document, { keepRevealed: false });
     for (const el of Array.from(ownedAttrEls)) {
         if (el.isConnected)

@@ -1,16 +1,16 @@
 # Privacy Policy — LeakVeil Web
 
-**Effective Version:** `1.0.0`
+**Effective Version:** `1.0.1`
 
 LeakVeil Web is a local-only privacy masking browser extension for screen recordings and live demos. Everything runs inside your browser with zero external servers.
 
 ## 1. Data Processed Locally in Your Browser
 
-- **Page Content (In-Tab Only):** When enabled on a website, the content script scans visible text nodes in the light DOM and open Shadow DOM, plus `readonly` (non-disabled) text-like form inputs (`<input readonly>` of types `text`, `search`, `email`, `tel`, `url`, `number`, or omitted type) and `<textarea readonly>` elements inside your active tabs to mask matching patterns (API keys/tokens, email addresses, phone numbers, IPv4/IPv6 addresses, Luhn-verified payment card numbers, and user-defined custom words). LeakVeil Web skips editable `<input>`, `<textarea>`, and `contenteditable` fields, **never reads `<input type="password">` values**, and **never reads cookies, `localStorage`, or `sessionStorage`**.
-- **DOM Text Handling & Ephemeral In-Memory State (`v1.0.0`):**
-  - Original matched strings are held in extension-isolated tab memory (`WeakMap`) so masking can be temporarily toggled with `Alt+Click`, switched between modes, or restored on rescan/unmask.
-  - In **`Blur (visual)`** and **`Solid cover (recommended)`** modes, visual masking is applied via CSS while the underlying text remains in the page DOM.
-  - In **`Fake text`** and **`Pixelate (visual)`** modes, the displayed DOM text is replaced with neutral placeholders or an inline pixelated `<canvas>` (in `Pixelate` mode, spans briefly use `Solid cover` CSS before rasterization and fail closed to `Solid cover` if Canvas 2D is unavailable, text is multiline, or canvas dimensions exceed limits; read-only form fields always use CSS styling without modifying `.value`).
+- **Page Content (In-Tab Only):** When enabled on a website, the content script scans visible text nodes in the light DOM and open Shadow DOM (including late-attached shadow roots), sensitive HTML attributes (`title`, `alt`, `placeholder`, `aria-label`, and `mailto:` links), plus `readonly` and `disabled` text-like form inputs (`<input>` of types `text`, `search`, `email`, `tel`, `url`, `number`, or omitted type, and `<textarea>`) inside your active tabs to mask matching patterns (API keys/tokens, email addresses, phone numbers, IPv4/IPv6 addresses, Luhn-verified payment card numbers, and user-defined custom words). LeakVeil Web skips editable `<input>`, `<textarea>`, and `contenteditable` fields, **never reads `<input type="password">` values**, and **never reads cookies, `localStorage`, or `sessionStorage`**.
+- **DOM Text Handling & Ephemeral In-Memory State (`v1.0.1`):**
+  - Original matched strings and redacted attribute values are held strictly in extension-isolated tab memory (`WeakMap`) so masking can be temporarily toggled with `Alt+Click`, switched between modes, or restored on rescan/unmask without exposing originals to `Ctrl+F`, clipboard copy, PDF export, or accessibility trees.
+  - Across **all four modes** (**`Solid cover`** default, **`Blur (visual)`**, **`Pixelate (visual)`**, and **`Fake text`**), matched DOM text nodes are replaced with neutral placeholders (`•` characters in `Solid cover`, `x` characters in `Blur (visual)`, synthetic placeholders in `Fake text`, or an inline pixelated `<canvas>` in `Pixelate (visual)` — which temporarily uses `Solid cover` before `requestAnimationFrame` rasterization and fails closed to `Solid cover` if Canvas 2D is unavailable, text is multiline, or canvas dimensions exceed limits). Sensitive attributes are likewise replaced with neutral placeholders in-memory (`WeakMap`-backed).
+  - `readonly` and `disabled` `<input>`/`<textarea>` form fields remain visually masked via CSS without mutating `.value` so page copy buttons keep working.
   - In **`Fake text`** mode, a per-frame in-memory 2,000-entry LRU placeholder cache keeps repeated email, phone, and IP placeholders consistent within that frame and is cleared when masking is disabled, paused on the site, switched away from `Fake text`, switched to another profile, or reloaded. None of this in-tab memory is ever written to disk or transmitted anywhere.
 - **Extension Local Storage (`storage.local`):**
   - `leakveil:settings`: Your profiles, active profile, masking mode, enabled detector toggles, user-configured `customWords`, paused site hostnames (`pausedHosts`), and settings revision counter.

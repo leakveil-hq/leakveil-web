@@ -6,8 +6,13 @@
  * Run: node tests/background.test.mjs
  */
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
-const src = readFileSync(new URL("../background.js", import.meta.url), "utf8");
+const BACKGROUND_JS_PATH = path.resolve(fileURLToPath(new URL("../background.js", import.meta.url)));
+const src = readFileSync(BACKGROUND_JS_PATH, "utf8");
+const bgScript = new vm.Script(src, { filename: BACKGROUND_JS_PATH });
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -162,8 +167,17 @@ function makeSessionChrome({
 }
 
 function load(chrome) {
-    const fn = new Function("chrome", src);
-    fn(chrome);
+    const context = vm.createContext({
+        chrome,
+        URL,
+        URLSearchParams,
+        console,
+        setTimeout,
+        clearTimeout,
+        queueMicrotask,
+        structuredClone,
+    });
+    bgScript.runInContext(context);
 }
 
 // --- panic hotkey & fallback ------------------------------------------------

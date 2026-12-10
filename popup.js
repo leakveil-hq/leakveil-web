@@ -121,15 +121,6 @@ async function readStoredSettingsStrict() {
     const res = await chrome.storage.local.get(SETTINGS_KEY);
     return normalizeSettings(res?.[SETTINGS_KEY]);
 }
-async function loadSettings() {
-    try {
-        return await readStoredSettingsStrict();
-    }
-    catch {
-        /* storage unavailable - fall through to defaults */
-        return normalizeSettings(undefined);
-    }
-}
 async function saveSettings(s) {
     await chrome.storage.local.set({ [SETTINGS_KEY]: s });
 }

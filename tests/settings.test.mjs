@@ -65,8 +65,7 @@ const popupMod = buildSettingsModule(
     popupSrc,
     `const SETTINGS_KEY = "leakveil:settings";
 ${extractFn(popupSrc, "readStoredSettingsStrict")}
-${extractFn(popupSrc, "loadSettings")}
-const extra = { loadSettings, readStoredSettingsStrict };`,
+const extra = { readStoredSettingsStrict };`,
 );
 const optionsMod = buildSettingsModule(
     optionsSrc,
@@ -130,41 +129,38 @@ check("schema parity: selector and custom word limits match across files",
     contentMod.MAX_CUSTOM_WORD_LEN === 128 &&
     bgMod.MAX_CUSTOM_WORD_LEN === 128);
 
-// --- popup.loadSettings / readStoredSettingsStrict ---------------------------
+// --- popup.readStoredSettingsStrict -----------------------------------------
 withChrome({ get: async () => ({ "leakveil:settings": { version: 1, activeProfileId: "x", profiles: { x: { name: "X" } } } }) });
-let s = await popupMod.extra.loadSettings();
+let s = await popupMod.extra.readStoredSettingsStrict();
 check("popup: valid stored settings normalized", s.activeProfileId === "x" && s.revision === 0);
 
 withChrome({ get: async () => ({}) });
-s = await popupMod.extra.loadSettings();
+s = await popupMod.extra.readStoredSettingsStrict();
 check("popup: empty storage -> defaults", s.activeProfileId === "default" && !!s.profiles.default);
 
 withChrome({ get: async () => ({ "leakveil:settings": "garbage" }) });
-s = await popupMod.extra.loadSettings();
+s = await popupMod.extra.readStoredSettingsStrict();
 check("popup: non-object stored value -> defaults", s.activeProfileId === "default");
 
 withChrome({ get: async () => ({ "leakveil:settings": { version: 1, activeProfileId: "x", profiles: {} } }) });
-s = await popupMod.extra.loadSettings();
+s = await popupMod.extra.readStoredSettingsStrict();
 check("popup: empty profiles map -> defaults", s.activeProfileId === "default");
 
 withChrome({ get: async () => { throw new Error("storage gone"); } });
-s = await popupMod.extra.loadSettings();
-check("popup: loadSettings swallows storage failure -> defaults", s.activeProfileId === "default");
-
 let strictRejected = false;
 try { await popupMod.extra.readStoredSettingsStrict(); } catch { strictRejected = true; }
 check("popup: readStoredSettingsStrict propagates storage rejection", strictRejected);
 
 withChrome({ get: async () => ({}) });
-const a = await popupMod.extra.loadSettings();
+const a = await popupMod.extra.readStoredSettingsStrict();
 a.profiles.default.name = "MUTATED";
 a.profiles.default.patterns.card = false;
-const b = await popupMod.extra.loadSettings();
+const b = await popupMod.extra.readStoredSettingsStrict();
 check("popup: defaults are a deep clone (mutation cannot poison future loads)",
     b.profiles.default.name === "Default" && b.profiles.default.patterns.card === true);
 
 withChrome({ get: async () => ({ "leakveil:settings": { version: 1, activeProfileId: "x", profiles: { x: { name: "X" } } } }) });
-const partialPopup = await popupMod.extra.loadSettings();
+const partialPopup = await popupMod.extra.readStoredSettingsStrict();
 check("popup: partial profile normalized with patterns/customWords/mode/enabled",
     partialPopup.profiles.x.enabled === true &&
     partialPopup.profiles.x.mode === "solid" &&

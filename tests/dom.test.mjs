@@ -8,9 +8,14 @@
  * Run:  node tests/dom.test.mjs
  */
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { JSDOM, VirtualConsole } from "jsdom";
 
-const src = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+const CONTENT_JS_PATH = path.resolve(fileURLToPath(new URL("../content.js", import.meta.url)));
+const src = readFileSync(CONTENT_JS_PATH, "utf8");
+const contentScript = new vm.Script(src, { filename: CONTENT_JS_PATH });
 const SETTINGS_KEY = "leakveil:settings";
 const CLICKBLUR_KEY = "leakveil:clickblur";
 const SK_LIVE_PREFIX = ["sk", "live", ""].join("_");
@@ -161,7 +166,7 @@ function makePage(html, { url = "https://example.test/page", settings = settings
     window.EventTarget.prototype.removeEventListener = function (type, fn, opts) {
         return origRem.call(this, type, wrappedListeners.get(fn) || fn, opts);
     };
-    window.eval(src);
+    contentScript.runInContext(dom.getInternalVMContext());
     return { window, listeners, store, dom, sentMessages };
 }
 
@@ -2248,6 +2253,37 @@ async function main() {
             canvasSpans.length === 300 &&
             solidSpans.length === 20 &&
             !d.body.textContent.includes("@example.com"));
+        pg.dom.window.close();
+    }
+
+    // 57. Batch 3: panic overlay aria-label, focus trap, and focus restoration
+    {
+        const pg = makePage(`<button id="behindA" type="button">A</button><button id="behindB" type="button">B</button>`);
+        await sleep(60);
+        const d = pg.window.document;
+        const btnA = d.getElementById("behindA");
+        btnA.focus();
+        check("panic a11y setup: #behindA focused before panic", d.activeElement === btnA);
+        send(pg, { type: "leakveil:panic", state: true });
+        const ov = findPanicOverlay(d);
+        check("panic a11y: overlay has accessible aria-label, role=dialog, aria-modal=true, tabIndex=-1, and receives focus",
+            !!ov &&
+            ov.getAttribute("aria-label") === "LeakVeil panic screen cover. Click or press Ctrl+Shift+X to dismiss." &&
+            ov.getAttribute("role") === "dialog" &&
+            ov.getAttribute("aria-modal") === "true" &&
+            ov.tabIndex === -1 &&
+            d.activeElement === ov);
+        const tabEv = trusted(new pg.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+        d.dispatchEvent(tabEv);
+        const shiftTabEv = trusted(new pg.window.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+        d.dispatchEvent(shiftTabEv);
+        check("panic focus trap: Tab and Shift+Tab prevented and focus stays on overlay",
+            tabEv.defaultPrevented === true &&
+            shiftTabEv.defaultPrevented === true &&
+            d.activeElement === ov);
+        send(pg, { type: "leakveil:panic", state: false });
+        check("panic dismiss: restores focus to underlying #behindA button",
+            !findPanicOverlay(d) && d.activeElement === btnA);
         pg.dom.window.close();
     }
 

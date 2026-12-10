@@ -1,7 +1,8 @@
 {
   "name": "leakveil-web",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "GPL-3.0-only",
+  "author": "LeakVeil",
   "private": true,
   "type": "module",
   "description": "Dev-only test harness for LeakVeil Web. The extension itself has zero dependencies.",

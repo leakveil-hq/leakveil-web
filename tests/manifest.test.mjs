@@ -23,8 +23,12 @@ const pkgLock = JSON.parse(readFileSync(new URL("package-lock.json", root), "utf
 
 check("manifest v3", manifest.manifest_version === 3);
 check("name and version present", typeof manifest.name === "string" && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(manifest.version));
-check("manifest version matches package.json", manifest.version === pkg.version);
-check("minimum_chrome_version is 102", manifest.minimum_chrome_version === "102");
+check("manifest version matches package.json and package-lock.json",
+    manifest.version === pkg.version &&
+    manifest.version === pkgLock.version &&
+    manifest.version === pkgLock.packages?.[""]?.version);
+check("package.json author is LeakVeil", pkg.author === "LeakVeil");
+check("minimum_chrome_version is 114", manifest.minimum_chrome_version === "114");
 check(
     "only storage and contextMenus permissions (no tabs)",
     JSON.stringify([...(manifest.permissions || [])].sort()) === JSON.stringify(["contextMenus", "storage"]) &&
@@ -68,8 +72,12 @@ const allowlist = allowMatch
     ? Array.from(allowMatch[1].matchAll(/"([^"]+)"/g), (m) => m[1])
     : [];
 const localFiles = ["content.css", "content.js", "background.js", "popup.js", "options.js", "popup.html", "options.html"];
-check("RUNTIME_ALLOWLIST has strictly 11 runtime files and 0 markdown/LICENSE files",
-    allowlist.length === 11 && allowlist.includes("content.css") && allowlist.every((f) => !/\.(?:md)$/i.test(f) && f !== "LICENSE"));
+check("RUNTIME_ALLOWLIST has strictly 13 files including LICENSE and NOTICE.txt and 0 markdown files",
+    allowlist.length === 13 &&
+    allowlist.includes("content.css") &&
+    allowlist.includes("LICENSE") &&
+    allowlist.includes("NOTICE.txt") &&
+    allowlist.every((f) => !/\.(?:md)$/i.test(f)));
 check("RUNTIME_ALLOWLIST JS/HTML/CSS files match scanned localFiles",
     JSON.stringify(allowlist.filter((f) => /\.(?:js|html|css)$/.test(f)).sort()) === JSON.stringify([...localFiles].sort()));
 check("packager validates content_scripts[].css against RUNTIME_ALLOWLIST",
@@ -100,7 +108,7 @@ const isReservedIpv4 = (ip) => {
 };
 const phoneRe = /(?<![A-Za-z0-9_])(?:\+\d{1,3}[-. ]?\(?\d{2,4}\)?[-. ]?\d{3,4}[-. ]?\d{3,6}|\(\d{3}\)[-. ]?\d{3}[-. ]?\d{4}|\d{3,4}[-. ]\d{3,4}[-. ]\d{4})(?![A-Za-z0-9_])/g;
 const localPathRe = /(?:[A-Za-z]:\\[^\s"'`]+|\/Users\/[^\s"'`]+|\/home\/[^\s"'`]+)/;
-for (const f of ["manifest.json", ...localFiles, "README.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md"]) {
+for (const f of ["manifest.json", ...localFiles, "NOTICE.txt", "README.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md"]) {
     const raw = readFileSync(new URL(f, root), "utf8");
     const norm = normDigits(raw);
     const v4s = norm.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [];
@@ -145,7 +153,16 @@ check("popup switches use <span class=\"switch\"> + role=\"switch\" + aria-hidde
     !popupHtml.includes('<label class="switch">'));
 // Phone detector must not treat bare long digit runs (>12, no +) as phones.
 check("phone validator caps bare runs at 12 digits", content.includes('d.length > 12 && !s.trim().startsWith("+")'));
-check("version is 1.0.0", manifest.version === "1.0.0" && pkg.version === "1.0.0");
+check("version is 1.0.1", manifest.version === "1.0.1" && pkg.version === "1.0.1");
+check("NOTICE.txt exists and contains GPL-3.0-only attribution", (() => {
+    const noticeUrl = new URL("NOTICE.txt", root);
+    if (!existsSync(noticeUrl)) return false;
+    const notice = readFileSync(noticeUrl, "utf8");
+    return notice.includes("LeakVeil Web v1.0.1") &&
+        notice.includes("Copyright (C) 2026 LeakVeil contributors") &&
+        notice.includes("GPL-3.0-only") &&
+        notice.includes("LICENSE");
+})());
 check("package.json and package-lock.json declare GPL-3.0-only license",
     pkg.license === "GPL-3.0-only" && pkgLock.packages?.[""]?.license === "GPL-3.0-only");
 check(".gitattributes enforces LF text and binary png", (() => {
@@ -194,7 +211,7 @@ check("content.css contains zero static fingerprinting selectors",
     !contentCss.includes(".leakveil-manual-blur") &&
     !contentCss.includes("data-leakveil"));
 const legacyBrandRe = new RegExp(["key" + "blur", "kb" + "-mode-"].join("|"), "i");
-for (const f of ["manifest.json", ...localFiles, "README.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "package.json", "package-lock.json", "scripts/package-store.mjs"]) {
+for (const f of ["manifest.json", ...localFiles, "NOTICE.txt", "README.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "package.json", "package-lock.json", "scripts/package-store.mjs"]) {
     const src = readFileSync(new URL(f, root), "utf8");
     check(`zero legacy brand strings: ${f}`, !legacyBrandRe.test(src));
 }
