@@ -1081,7 +1081,7 @@ async function main() {
             `<pre id="shBulk"><code>${lines}</code></pre>` +
             `<h2 id="h2Split"><span>4111</span> <span>1111</span> <span>1111</span> <span id="last4">1111</span></h2>`,
         );
-        await sleep(120);
+        await sleep(220);
         const d = pg.window.document;
         const sh1Masks = findMaskSpans(d.getElementById("sh1"), d);
         const sh2Masks = findMaskSpans(d.getElementById("sh2"), d);
@@ -1791,14 +1791,16 @@ async function main() {
             !!findPanicOverlay(d) &&
             !!getInjectedStyle(d) &&
             d.getElementById("zro").getAttribute("aria-hidden") === "true" &&
-            !d.getElementById("zopt").textContent.includes("opt@example.com"));
+            d.getElementById("zro").type === "password" &&
+            !d.getElementById("zopt").textContent.includes("opt@example.com") &&
+            !d.getElementById("zsel").outerHTML.includes("opt@example.com"));
         // Simulate extension reload/update invalidating chrome.runtime.id
         pg.window.chrome.runtime.id = undefined;
         const mut = d.createElement("p");
         mut.textContent = "after@example.com";
         d.body.appendChild(mut);
         await sleep(80);
-        check("zombie fail-closed teardown: 0 secrets restored, masks/styles/aria-hidden kept, panic dismissed, 0 errors",
+        check("zombie fail-closed teardown: 0 secrets restored, masks/styles/aria-hidden/type=password kept, panic dismissed, 0 errors",
             domErrors === 0 &&
             findMaskSpans(d).length === 1 &&
             !d.getElementById("zp").textContent.includes("user@example.com") &&
@@ -1806,7 +1808,9 @@ async function main() {
             d.getElementById("zcb").classList.contains(cls.clickblur) &&
             d.getElementById("zro").classList.contains(cls.mask) &&
             d.getElementById("zro").getAttribute("aria-hidden") === "true" &&
+            d.getElementById("zro").type === "password" &&
             !d.getElementById("zopt").textContent.includes("opt@example.com") &&
+            !d.getElementById("zsel").outerHTML.includes("opt@example.com") &&
             !findPanicOverlay(d) &&
             !!getInjectedStyle(d));
         // Subsequent DOM mutation does not re-mask or throw (observers disconnected)
@@ -2452,30 +2456,37 @@ async function main() {
         );
         await sleep(80);
         const d = pg.window.document;
+        const sNoVal = d.getElementById("sNoVal");
         const oNoVal = d.getElementById("oNoVal");
         const oWithVal = d.getElementById("oWithVal");
-        check("select/option solid: redacts secret option text, preserves select.value & plain option",
+        check("select/option solid: redacts option text, keeps outerHTML secret-free, preserves explicit .value & plain option",
             !oNoVal.textContent.includes("sel@example.com") &&
             /^•+$/.test(oNoVal.textContent) &&
-            d.getElementById("sNoVal").value === "sel@example.com" &&
+            !oNoVal.hasAttribute("value") &&
+            !sNoVal.outerHTML.includes("sel@example.com") &&
             d.getElementById("oPlain").textContent === "Normal label" &&
             oWithVal.textContent.startsWith("Call •") &&
             !oWithVal.textContent.includes("7700") &&
             d.getElementById("sWithVal").value === "id-42");
 
         await changeSettings(pg, settingsOf(profile({ mode: "blur" })));
-        check("select/option blur: replaces matched option text with x placeholders",
-            /^x+$/.test(oNoVal.textContent) && !oNoVal.textContent.includes("sel@example.com"));
+        check("select/option blur: replaces matched option text with x placeholders and keeps outerHTML secret-free",
+            /^x+$/.test(oNoVal.textContent) &&
+            !oNoVal.textContent.includes("sel@example.com") &&
+            !sNoVal.outerHTML.includes("sel@example.com"));
 
         await changeSettings(pg, settingsOf(profile({ mode: "fake" })));
-        check("select/option fake: replaces matched option text with fake placeholder & preserves .value",
+        check("select/option fake: replaces matched option text with fake placeholder, keeps outerHTML secret-free & preserves explicit .value",
             /^user\d+@example\.com$/.test(oNoVal.textContent) &&
-            d.getElementById("sNoVal").value === "sel@example.com" &&
+            !oNoVal.hasAttribute("value") &&
+            !sNoVal.outerHTML.includes("sel@example.com") &&
+            d.getElementById("sWithVal").value === "id-42" &&
             oWithVal.textContent.includes("+1 555"));
 
         await changeSettings(pg, settingsOf(profile({ enabled: false })));
-        check("select/option disable: restores original text and removes extension-added value attr",
+        check("select/option disable: restores original text and .value cleanly without leaving value attr",
             oNoVal.textContent === "sel@example.com" &&
+            sNoVal.value === "sel@example.com" &&
             !oNoVal.hasAttribute("value") &&
             oWithVal.textContent === "Call +44 7700 900123" &&
             oWithVal.getAttribute("value") === "id-42");
@@ -2569,6 +2580,261 @@ async function main() {
         const st = send(pg, { type: "leakveil:getState" });
         check("countLiveMasks: 2 combined text+attr elements + 1 attr-only element = 3 (no double-count)",
             st?.masked === 3);
+        pg.dom.window.close();
+    }
+
+    // 66. v1.0.2 polish: savedInputType round-trip (Ctrl+F/PDF protection) & @media print CSS
+    {
+        const pg = makePage(
+            `<input id="roNoType" readonly value="a@example.com" />` +
+            `<input id="roEmail" type="email" readonly value="b@example.com" />` +
+            `<input id="disUrl" type="url" disabled value="https://app.example.com/key=${FAKE_STRIPE_KEY}" />` +
+            `<textarea id="taPrint" readonly>c@example.com</textarea>`,
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        const roNoType = d.getElementById("roNoType");
+        const roEmail = d.getElementById("roEmail");
+        const disUrl = d.getElementById("disUrl");
+        const taPrint = d.getElementById("taPrint");
+        const styleEl = getInjectedStyle(d);
+        check("savedInputType: text/email/url readonly+disabled inputs become type=password with .value untouched",
+            roNoType.type === "password" && roNoType.value === "a@example.com" &&
+            roEmail.type === "password" && roEmail.value === "b@example.com" &&
+            disUrl.type === "password" && disUrl.value === `https://app.example.com/key=${FAKE_STRIPE_KEY}`);
+        check("@media print: injected CSS hides masked inputs & textareas during print",
+            !!styleEl &&
+            /@media\s+print\s*\{[\s\S]*visibility:\s*hidden\s*!important/.test(styleEl.textContent) &&
+            styleEl.textContent.includes(`input.${cls.mask}, textarea.${cls.mask}`));
+
+        // Alt+Click peek restores original type, Escape re-applies type=password
+        roNoType.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        roEmail.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("savedInputType: Alt+Click peek restores original type attribute",
+            !roNoType.hasAttribute("type") && roNoType.type === "text" &&
+            roEmail.getAttribute("type") === "email");
+        d.dispatchEvent(trusted(new pg.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+        await sleep(30);
+        check("savedInputType: Escape re-applies type=password",
+            roNoType.type === "password" && roEmail.type === "password");
+
+        // Disable restores original type attributes cleanly
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("savedInputType: disable restores original type attrs cleanly",
+            !roNoType.hasAttribute("type") && roNoType.type === "text" &&
+            roEmail.getAttribute("type") === "email" &&
+            disUrl.getAttribute("type") === "url" &&
+            !taPrint.classList.contains(cls.mask));
+
+        // Re-enable -> fail-closed teardown leaves type=password in place
+        await changeSettings(pg, settingsOf(profile({ enabled: true })));
+        check("savedInputType: re-enable re-applies type=password",
+            roNoType.type === "password" && roEmail.type === "password" && disUrl.type === "password");
+        pg.window.chrome.runtime.id = undefined;
+        const mut = d.createElement("p");
+        mut.textContent = "trig@example.com";
+        d.body.appendChild(mut);
+        await sleep(40);
+        check("savedInputType: fail-closed teardown keeps type=password in place",
+            roNoType.type === "password" && roEmail.type === "password" && disUrl.type === "password");
+        pg.dom.window.close();
+    }
+
+    // 67. v1.0.2 polish: circuit-breaker post-cooldown recovery (transient) & hostile cap (2nd trip)
+    {
+        let nowTick = 1000;
+        const recoveryTimers = [];
+        const clearedRecoveryIds = [];
+        let nextRecTid = 8000;
+        const pg = makePage(`<p id="trP">tr@example.com</p><p id="hoP">ho@example.com</p>`, {
+            setupWindow: (win) => {
+                win.performance.now = () => nowTick;
+                const origST = win.setTimeout;
+                const origCT = win.clearTimeout;
+                win.setTimeout = (fn, ms, ...args) => {
+                    if (ms === 5100) {
+                        const id = ++nextRecTid;
+                        recoveryTimers.push({ id, fn, ms, cleared: false });
+                        return id;
+                    }
+                    return origST(fn, ms, ...args);
+                };
+                win.clearTimeout = (id) => {
+                    if (id >= 8000) {
+                        clearedRecoveryIds.push(id);
+                        const rec = recoveryTimers.find((r) => r.id === id);
+                        if (rec) rec.cleared = true;
+                    }
+                    return origCT(id);
+                };
+            },
+        });
+        await sleep(80);
+        const d = pg.window.document;
+        const trP = d.getElementById("trP");
+        const hoP = d.getElementById("hoP");
+
+        // (a) Transient burst: revert 6 times, stop page MO, fire 5100ms recovery -> re-masks cleanly
+        let trRestores = 0;
+        const trMo = new pg.window.MutationObserver(() => {
+            if (trP.textContent !== "tr@example.com") {
+                trRestores++;
+                trP.textContent = "tr@example.com";
+            }
+        });
+        trMo.observe(trP, { childList: true, subtree: true, characterData: true });
+        trP.textContent = "tr@example.com";
+        await sleep(80);
+        trMo.disconnect();
+        check("circuit-breaker transient: trips cooldown and schedules 1 recovery timer (5100ms)",
+            trRestores >= 5 && trRestores <= 8 && recoveryTimers.length === 1 && !recoveryTimers[0].cleared);
+        nowTick += 5100;
+        recoveryTimers[0].fn();
+        await sleep(40);
+        check("circuit-breaker transient: recovery timer re-masks element after cooldown",
+            findMaskSpans(trP, d).length === 1 && !trP.textContent.includes("tr@example.com"));
+
+        // Advancing beyond 1s resets trips = 0 so a later transient burst can still recover
+        nowTick += 1200;
+        let trRestores2 = 0;
+        const trMo2 = new pg.window.MutationObserver(() => {
+            if (trP.textContent !== "tr@example.com") {
+                trRestores2++;
+                trP.textContent = "tr@example.com";
+            }
+        });
+        trMo2.observe(trP, { childList: true, subtree: true, characterData: true });
+        trP.textContent = "tr@example.com";
+        await sleep(80);
+        trMo2.disconnect();
+        check("circuit-breaker transient: recovered element resets trips and recovers again on later burst",
+            trRestores2 >= 5 && recoveryTimers.length === 2);
+        nowTick += 5100;
+        recoveryTimers[1].fn();
+        await sleep(40);
+        check("circuit-breaker transient: 2nd burst re-masked after cooldown",
+            findMaskSpans(trP, d).length === 1 && !trP.textContent.includes("tr@example.com"));
+
+        // (b) Hostile reverter: Trip #1 schedules recovery -> Trip #2 caps element with 0 further retries
+        let hoRestores = 0;
+        const hoMo = new pg.window.MutationObserver(() => {
+            if (hoP.textContent !== "ho@example.com") {
+                hoRestores++;
+                hoP.textContent = "ho@example.com";
+            }
+        });
+        hoMo.observe(hoP, { childList: true, subtree: true, characterData: true });
+        hoP.textContent = "ho@example.com";
+        await sleep(80);
+        const timersAfterTrip1 = recoveryTimers.length;
+        const restoresAfterTrip1 = hoRestores;
+        check("circuit-breaker hostile: Trip #1 schedules 1 recovery timer",
+            timersAfterTrip1 === 3 && restoresAfterTrip1 >= 5);
+        nowTick += 5100;
+        recoveryTimers[2].fn();
+        await sleep(80);
+        hoMo.disconnect();
+        check("circuit-breaker hostile: Trip #2 caps element without scheduling further recovery timers",
+            recoveryTimers.length === 3 && hoRestores > restoresAfterTrip1 && hoRestores <= restoresAfterTrip1 + 8);
+        pg.dom.window.close();
+    }
+
+    // 68. v1.0.2 polish: adaptive bootVeil extends past 250ms up to 600ms while activeScanJobs drain
+    {
+        const manyP = Array.from({ length: 60 }, (_, i) => `<p>av${i}@example.com</p>`).join("");
+        let nowTick = 0;
+        const scheduledVeilTimers = [];
+        const heldWorkCallbacks = [];
+        let nextVeilTid = 9000;
+        const pg = makePage(manyP, {
+            setupWindow: (win) => {
+                win.performance.now = () => nowTick;
+                const origST = win.setTimeout;
+                const origCT = win.clearTimeout;
+                win.setTimeout = (fn, ms, ...args) => {
+                    if (ms === 250 || ms === 100) {
+                        const id = ++nextVeilTid;
+                        scheduledVeilTimers.push({ id, fn, ms, cleared: false });
+                        return id;
+                    }
+                    return origST(fn, ms, ...args);
+                };
+                win.clearTimeout = (id) => {
+                    if (id >= 9000) {
+                        const rec = scheduledVeilTimers.find((t) => t.id === id);
+                        if (rec) rec.cleared = true;
+                    }
+                    return origCT(id);
+                };
+                // Hold MessageChannel work frames so activeScanJobs stays non-empty at 250ms
+                win.MessageChannel = class {
+                    constructor() {
+                        const p1 = { onmessage: null, close() {} };
+                        const p2 = { postMessage() { if (p1.onmessage) heldWorkCallbacks.push(p1.onmessage); }, close() {} };
+                        this.port1 = p1;
+                        this.port2 = p2;
+                    }
+                };
+                const origCTW = win.document.createTreeWalker.bind(win.document);
+                win.document.createTreeWalker = (...args) => {
+                    const tw = origCTW(...args);
+                    let steps = 0;
+                    const origNext = tw.nextNode.bind(tw);
+                    tw.nextNode = () => {
+                        steps++;
+                        if (steps > 10) nowTick += 25;
+                        return origNext();
+                    };
+                    return tw;
+                };
+            },
+        });
+        const d = pg.window.document;
+        // Let init finish initial chunk so activeScanJobs is non-empty and initial 250ms timer is armed
+        await sleep(30);
+        // Simulate 250ms firing while activeScanJobs still has work -> should extend, not lift!
+        nowTick = 260;
+        const t250 = scheduledVeilTimers.find((t) => t.ms === 250);
+        if (t250) t250.fn();
+        check("adaptive bootVeil: extends past 250ms when activeScanJobs still draining",
+            !!t250 &&
+            heldWorkCallbacks.length > 0 &&
+            d.documentElement.style.getPropertyValue("opacity") === "0" &&
+            scheduledVeilTimers.some((t) => t.ms === 100));
+        // Simulate hard cap at 600ms -> lifts fail-open
+        nowTick = 605;
+        const tExt = scheduledVeilTimers.find((t) => t.ms === 100);
+        if (tExt) tExt.fn();
+        check("adaptive bootVeil: lifts fail-open at 600ms hard cap",
+            d.documentElement.style.getPropertyValue("opacity") === "");
+        while (heldWorkCallbacks.length) heldWorkCallbacks.shift()();
+        await sleep(50);
+        pg.dom.window.close();
+    }
+
+    // 69. v1.0.2 polish: beforeprint immediately re-hides Alt+Click peeked span & readonly input
+    {
+        const pg = makePage(
+            `<p id="bpP">bp@example.com</p><input id="bpIn" readonly value="bpin@example.com" />`,
+        );
+        await sleep(80);
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        const sp = findMaskSpans(d.getElementById("bpP"), d)[0];
+        const bpIn = d.getElementById("bpIn");
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        bpIn.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("beforeprint setup: span and readonly input are peeked before print",
+            !sp.classList.contains(cls.mask) && sp.textContent === "bp@example.com" &&
+            !bpIn.classList.contains(cls.mask) && bpIn.type === "text");
+        pg.window.dispatchEvent(new pg.window.Event("beforeprint"));
+        check("beforeprint: immediately re-hides peeked span and readonly input",
+            sp.classList.contains(cls.mask) &&
+            !sp.textContent.includes("bp@example.com") &&
+            bpIn.classList.contains(cls.mask) &&
+            bpIn.type === "password" &&
+            bpIn.getAttribute("aria-hidden") === "true");
         pg.dom.window.close();
     }
 

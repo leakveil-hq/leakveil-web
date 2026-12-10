@@ -4,6 +4,7 @@
  * them in place (blur / pixelate / solid / fake text). No network, no eval.
  */
 const BOOT_VEIL_TIMEOUT_MS = 250;
+const BOOT_VEIL_MAX_TIMEOUT_MS = 600;
 let bootVeilLifted = false;
 let bootVeilApplied = false;
 let bootVeilPrevOpacity = "";
@@ -68,6 +69,18 @@ function liftBootVeil() {
     }
     bootVeilApplied = false;
 }
+function onBootVeilTimeout() {
+    bootVeilTimer = null;
+    if (bootVeilLifted)
+        return;
+    const remaining = BOOT_VEIL_MAX_TIMEOUT_MS - (nowMs() - bootVeilStartedAt);
+    if (isExtensionContextValid() && autoEnabled && !sitePaused &&
+        activeScanJobs.length > 0 && remaining > 0) {
+        bootVeilTimer = setTimeout(onBootVeilTimeout, Math.min(100, remaining));
+        return;
+    }
+    liftBootVeil();
+}
 function startBootVeil() {
     if (bootVeilLifted)
         return;
@@ -96,7 +109,7 @@ function startBootVeil() {
         });
         bootVeilRootObserver.observe(document, { childList: true });
     }
-    bootVeilTimer = setTimeout(liftBootVeil, BOOT_VEIL_TIMEOUT_MS);
+    bootVeilTimer = setTimeout(onBootVeilTimeout, BOOT_VEIL_TIMEOUT_MS);
 }
 startBootVeil();
 const DEFAULT_PROFILE = {
@@ -956,13 +969,20 @@ const activePixelateSpans = new Set();
 let savedInlineStyles = new WeakMap();
 const inlineHardenedEls = new WeakSet();
 let savedAriaHidden = new WeakMap();
+let savedInputType = new WeakMap();
 const ownedOptionEls = new Set();
 let originalOptionText = new WeakMap();
 let expectedOptionText = new WeakMap();
-const addedOptionValueAttr = new WeakSet();
-const remaskAttempts = new WeakMap();
+let remaskAttempts = new WeakMap();
 const moGuardForNode = new WeakMap();
 const peekTimers = new Map();
+const remaskRecoveryTimers = new Set();
+function clearAllRemaskRecoveryTimers() {
+    for (const tid of remaskRecoveryTimers) {
+        clearTimeout(tid);
+    }
+    remaskRecoveryTimers.clear();
+}
 function clearPeekTimer(el) {
     const tid = peekTimers.get(el);
     if (tid !== undefined) {
@@ -1026,6 +1046,7 @@ function pruneDisconnectedOwned() {
             revealedMeta.delete(el);
             savedInlineStyles.delete(el);
             savedAriaHidden.delete(el);
+            savedInputType.delete(el);
             pruned = true;
         }
     }
@@ -1161,6 +1182,9 @@ const LEAKVEIL_STYLE_CSS = `
       outline: 2px solid #ff5f56 !important;
       outline-offset: 1px !important;
       cursor: crosshair !important;
+    }
+    @media print {
+      input.${CLS_MASK}, textarea.${CLS_MASK} { visibility: hidden !important; }
     }
   `;
 let leakveilStyleEl = null; // private reference: a page-owned element with the same id must not disable us
@@ -1575,6 +1599,7 @@ const INLINE_PASSTHROUGH_TAGS = new Set([
     "SAMP", "VAR", "BDI", "BDO", "WBR", "INS", "DEL",
 ]);
 const READONLY_INPUT_TYPES = new Set(["", "text", "search", "email", "tel", "url", "number"]);
+const PASSWORD_MASKABLE_INPUT_TYPES = new Set(["", "text", "email", "url", "search", "tel"]);
 let patterns = [];
 let currentMode = "solid";
 let autoEnabled = false;
@@ -2436,9 +2461,12 @@ function scanInlineContainer(container) {
 }
 function isEligibleReadonlyInput(el) {
     const tag = upperTag(el);
-    if (tag === "INPUT" && (el.readOnly || el.disabled) &&
-        READONLY_INPUT_TYPES.has((el.type || "").toLowerCase())) {
-        return true;
+    if (tag === "INPUT" && (el.readOnly || el.disabled)) {
+        const t = (el.type || "").toLowerCase();
+        if (READONLY_INPUT_TYPES.has(t))
+            return true;
+        if (t === "password" && savedInputType.has(el))
+            return true;
     }
     return tag === "TEXTAREA" && (el.readOnly || el.disabled);
 }
@@ -2475,12 +2503,44 @@ function restoreInputA11yHide(inp) {
             inp.setAttribute("aria-hidden", prev);
     });
 }
+function applyInputTypeMask(inp) {
+    if (!inp || inp.nodeType !== 1 || upperTag(inp) !== "INPUT")
+        return false;
+    if (!savedInputType.has(inp)) {
+        const t = (inp.type || "").toLowerCase();
+        if (!PASSWORD_MASKABLE_INPUT_TYPES.has(t))
+            return false;
+        savedInputType.set(inp, inp.hasAttribute("type") ? inp.getAttribute("type") : null);
+    }
+    if ((inp.type || "").toLowerCase() !== "password") {
+        withInternalMutation(() => {
+            inp.type = "password";
+        });
+        return true;
+    }
+    return false;
+}
+function restoreInputTypeMask(inp) {
+    if (!inp || !savedInputType.has(inp))
+        return;
+    const prev = savedInputType.get(inp);
+    savedInputType.delete(inp);
+    if ((inp.type || "").toLowerCase() !== "password")
+        return;
+    withInternalMutation(() => {
+        if (prev === null)
+            inp.removeAttribute("type");
+        else
+            inp.setAttribute("type", prev);
+    });
+}
 function unmaskReadonlyInput(inp) {
     ownedReadonlyInputs.delete(inp);
     spanKindMap.delete(inp);
     spanModeMap.delete(inp);
     clearProtectedStyleProps(inp, true);
     restoreInputA11yHide(inp);
+    restoreInputTypeMask(inp);
     withInternalMutation(() => {
         inp.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES);
     });
@@ -2530,6 +2590,7 @@ function scanSingleProtectedInput(inp) {
                     }
                 });
                 applyInputA11yHide(inp);
+                applyInputTypeMask(inp);
                 spanKindMap.set(inp, hits[0].kind);
                 spanModeMap.set(inp, targetMode);
                 return 1;
@@ -2537,6 +2598,7 @@ function scanSingleProtectedInput(inp) {
             return 0;
         }
         applyInputA11yHide(inp);
+        applyInputTypeMask(inp);
         spanKindMap.set(inp, hits[0].kind);
         spanModeMap.set(inp, targetMode);
         if (!inp.classList.contains(CLS_MASK) || !inp.classList.contains(modeCls)) {
@@ -2559,6 +2621,7 @@ function scanSingleProtectedInput(inp) {
         inp.classList.add(CLS_MASK, modeCls);
     });
     applyInputA11yHide(inp);
+    applyInputTypeMask(inp);
     ownedReadonlyInputs.add(inp);
     spanKindMap.set(inp, hits[0].kind);
     spanModeMap.set(inp, targetMode);
@@ -2620,14 +2683,9 @@ function unmaskOption(opt) {
     ownedOptionEls.delete(opt);
     originalOptionText.delete(opt);
     expectedOptionText.delete(opt);
-    const addedVal = addedOptionValueAttr.has(opt);
-    addedOptionValueAttr.delete(opt);
     withInternalMutation(() => {
         if (orig !== undefined && (exp === undefined || opt.textContent === exp)) {
             opt.textContent = orig;
-        }
-        if (addedVal && orig !== undefined && opt.getAttribute("value") === orig) {
-            opt.removeAttribute("value");
         }
     });
 }
@@ -2655,17 +2713,9 @@ function scanSingleOption(opt) {
     if (ownedOptionEls.has(opt)) {
         if (expectedOptionText.get(opt) === cur)
             return 0;
-        const oldOrig = originalOptionText.get(opt);
-        const hadAddedVal = addedOptionValueAttr.has(opt);
         ownedOptionEls.delete(opt);
         originalOptionText.delete(opt);
         expectedOptionText.delete(opt);
-        addedOptionValueAttr.delete(opt);
-        if (hadAddedVal && oldOrig !== undefined && opt.getAttribute("value") === oldOrig) {
-            withInternalMutation(() => {
-                opt.removeAttribute("value");
-            });
-        }
     }
     const clean = cur.trim() ? findHits(cur) : [];
     if (!clean.length)
@@ -2673,12 +2723,6 @@ function scanSingleOption(opt) {
     const redacted = redactOptionText(cur, clean);
     if (redacted === cur)
         return 0;
-    if (!opt.hasAttribute("value")) {
-        addedOptionValueAttr.add(opt);
-        withInternalMutation(() => {
-            opt.setAttribute("value", cur);
-        });
-    }
     originalOptionText.set(opt, cur);
     expectedOptionText.set(opt, redacted);
     ownedOptionEls.add(opt);
@@ -2697,6 +2741,8 @@ const PEEK_TIMEOUT_MS = 10000;
 const REMASK_WINDOW_MS = 1000;
 const REMASK_MAX_PER_WINDOW = 5;
 const REMASK_COOLDOWN_MS = 5000;
+const REMASK_RECOVERY_DELAY_MS = REMASK_COOLDOWN_MS + 100;
+const REMASK_MAX_CONSECUTIVE_TRIPS = 2;
 const activeScanJobs = [];
 let workFrameScheduled = false;
 let workFrameTimer = null;
@@ -3118,6 +3164,32 @@ function isMaskContentIntact(maskEl) {
     const exp = expectedMaskText.get(maskEl);
     return exp !== undefined && maskEl.childElementCount === 0 && maskEl.textContent === exp;
 }
+function scheduleRemaskRecovery(el, st) {
+    if (!isExtensionContextValid() || !autoEnabled || sitePaused || !el || !el.isConnected)
+        return;
+    if (st.recoveryTimer !== null)
+        return;
+    const tid = setTimeout(() => {
+        remaskRecoveryTimers.delete(tid);
+        if (st.recoveryTimer === tid)
+            st.recoveryTimer = null;
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
+        if (!autoEnabled || sitePaused || patterns.length === 0 || !el.isConnected)
+            return;
+        if (st.trips >= REMASK_MAX_CONSECUTIVE_TRIPS)
+            return;
+        st.cooldownUntil = 0;
+        st.count = 0;
+        st.windowStart = nowMs();
+        queueFromMO(el, el);
+        drainPendingQueue(SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
+    }, REMASK_RECOVERY_DELAY_MS);
+    st.recoveryTimer = tid;
+    remaskRecoveryTimers.add(tid);
+}
 function isRemaskCoolingDown(el, now = nowMs()) {
     if (!el || el.nodeType !== 1)
         return false;
@@ -3127,7 +3199,14 @@ function isRemaskCoolingDown(el, now = nowMs()) {
     if (st.cooldownUntil > now)
         return true;
     if (st.cooldownUntil > 0 && st.cooldownUntil <= now) {
-        remaskAttempts.delete(el);
+        st.cooldownUntil = 0;
+        st.count = 0;
+        st.windowStart = now;
+        if (st.recoveryTimer !== null) {
+            clearTimeout(st.recoveryTimer);
+            remaskRecoveryTimers.delete(st.recoveryTimer);
+            st.recoveryTimer = null;
+        }
     }
     return false;
 }
@@ -3135,14 +3214,45 @@ function recordRemaskAttempt(el, now = nowMs()) {
     if (!el || el.nodeType !== 1)
         return false;
     let st = remaskAttempts.get(el);
-    if (!st || now - st.windowStart > REMASK_WINDOW_MS) {
-        st = { count: 1, windowStart: now, cooldownUntil: 0 };
+    if (!st) {
+        st = { count: 1, windowStart: now, cooldownUntil: 0, trips: 0, recoveryTimer: null };
         remaskAttempts.set(el, st);
+        return false;
+    }
+    if (st.cooldownUntil > now)
+        return true;
+    if (st.cooldownUntil > 0) {
+        st.cooldownUntil = 0;
+        st.count = 1;
+        st.windowStart = now;
+        if (st.recoveryTimer !== null) {
+            clearTimeout(st.recoveryTimer);
+            remaskRecoveryTimers.delete(st.recoveryTimer);
+            st.recoveryTimer = null;
+        }
+        return false;
+    }
+    if (now - st.windowStart > REMASK_WINDOW_MS) {
+        st.count = 1;
+        st.windowStart = now;
+        st.trips = 0;
         return false;
     }
     st.count++;
     if (st.count > REMASK_MAX_PER_WINDOW) {
-        st.cooldownUntil = now + REMASK_COOLDOWN_MS;
+        st.trips = (st.trips || 0) + 1;
+        if (st.trips >= REMASK_MAX_CONSECUTIVE_TRIPS) {
+            st.cooldownUntil = Infinity;
+            if (st.recoveryTimer !== null) {
+                clearTimeout(st.recoveryTimer);
+                remaskRecoveryTimers.delete(st.recoveryTimer);
+                st.recoveryTimer = null;
+            }
+        }
+        else {
+            st.cooldownUntil = now + REMASK_COOLDOWN_MS;
+            scheduleRemaskRecovery(el, st);
+        }
         return true;
     }
     return false;
@@ -4082,6 +4192,7 @@ function setAutoElementRevealed(el, reveal) {
                 revealedMaskEls.add(m);
                 clearProtectedStyleProps(m, true);
                 restoreInputA11yHide(m);
+                restoreInputTypeMask(m);
                 withInternalMutation(() => {
                     m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
                 });
@@ -4108,6 +4219,7 @@ function setAutoElementRevealed(el, reveal) {
                     }
                 });
                 applyInputA11yHide(m);
+                applyInputTypeMask(m);
                 if (ownedAttrEls.has(m))
                     reapplyRedactedAttrs(m);
             }
@@ -5452,6 +5564,8 @@ async function init(rescan = false) {
             activeScanJobs.length = 0;
             cancelWorkFrame();
             clearAllPeekTimers();
+            clearAllRemaskRecoveryTimers();
+            remaskAttempts = new WeakMap();
             shadowSweepWalker = null;
             readonlyScanNeeded = false;
             clickBlurPending = false;
@@ -5468,6 +5582,7 @@ async function init(rescan = false) {
             attachObserver(document);
         }
         if (!autoEnabled || sitePaused) {
+            clearAllRemaskRecoveryTimers();
             stopShadowSweep();
             if (sitePaused) {
                 clearClickBlurredIn(document);
@@ -5564,8 +5679,16 @@ function onPrerenderingChange() {
     hasSentInitialBadge = false;
     reportBadge(true);
 }
+function onBeforePrint() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
+    rehideAllRevealed();
+}
 window.addEventListener("pagehide", onPageHide);
 window.addEventListener("pageshow", onPageShow);
+window.addEventListener("beforeprint", onBeforePrint);
 document.addEventListener("prerenderingchange", onPrerenderingChange);
 // Slow fallback sweep for remembered click-blurs, late attachShadow & readonly inputs
 let periodicSweepInterval = setInterval(() => {
@@ -5619,6 +5742,7 @@ function teardownInvalidatedContext() {
     cancelRafPixelate();
     stopShadowSweep();
     clearAllPeekTimers();
+    clearAllRemaskRecoveryTimers();
     while (shadowCatchupTimers.length) {
         clearTimeout(shadowCatchupTimers.pop());
     }
@@ -5662,6 +5786,7 @@ function teardownInvalidatedContext() {
     window.removeEventListener("load", onWindowLoad, { once: true });
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("pageshow", onPageShow);
+    window.removeEventListener("beforeprint", onBeforePrint);
     try {
         chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
     }
@@ -5712,7 +5837,9 @@ function teardownInvalidatedContext() {
     expectedMaskText = new WeakMap();
     savedInlineStyles = new WeakMap();
     savedAriaHidden = new WeakMap();
+    savedInputType = new WeakMap();
     originalOptionText = new WeakMap();
     expectedOptionText = new WeakMap();
+    remaskAttempts = new WeakMap();
 }
 requestReinit(); // first load goes through the same serialized loop

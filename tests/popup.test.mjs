@@ -184,6 +184,10 @@ async function ready(window) {
             d.getElementById("stats").getAttribute("aria-atomic") === "true");
         check("stats show page masked count", d.getElementById("stats").textContent.includes("3"));
         check("getState queried the active tab", sent.some((m) => m.id === 7 && m.msg.type === "leakveil:getState"));
+        check("popup.html semantic landmarks: <main> and <h1 class='brand'> wrap all visible body regions",
+            !!d.querySelector("main") &&
+            d.querySelector("header h1.brand")?.textContent.trim() === "LeakVeil Web" &&
+            Array.from(d.body.children).every((el) => ["HEADER", "MAIN", "SCRIPT"].includes(el.tagName)));
         check("no VirtualConsole errors (test 1)", vcErrors.length === 0);
     }
     finally { dom.window.close(); }
