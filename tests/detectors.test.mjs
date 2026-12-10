@@ -29,8 +29,17 @@ function extractFn(name) {
     if (depth !== 0) throw new Error(`unbalanced braces extracting ${name}`);
     return src.slice(start, i + 1);
 }
+function extractStmt(name) {
+    const start = src.indexOf(`const ${name} =`);
+    if (start < 0) throw new Error(`${name} not found in content.js`);
+    const end = src.indexOf(";", start);
+    if (end < 0) throw new Error(`${name} terminating ; not found`);
+    return src.slice(start, end + 1);
+}
 
 const harness = `
+${extractStmt("MAX_CUSTOM_WORDS")}
+${extractStmt("MAX_CUSTOM_WORD_LEN")}
 ${extractFn("normalizeDigits")}
 ${extractFn("luhnValid")}
 ${extractFn("ipv4Valid")}
@@ -592,6 +601,44 @@ check("customWords: caps compiled entries at 1000", (() => {
     const many = Array.from({ length: 1200 }, (_, i) => `wordItem${i}`);
     const pats = buildPatterns({ ...customProfile, customWords: many });
     return pats.length === 1 && pats[0].regex.source.split("|").length === 1000;
+})());
+check("customWords: rejects >128-char and 13,000-char words while accepting 128-char word and keeping built-in detectors", (() => {
+    const w128 = "a".repeat(128);
+    const w129 = "b".repeat(129);
+    const w13k = "c".repeat(13000);
+    const pats = buildPatterns({ ...customProfile, customWords: [w128, w129, w13k, "!!!"] });
+    const hits = findAll(`user@example.com ${w128} ${w13k}`, { ...ALL_ON, customWords: [w128, w129, w13k, "!!!"] });
+    return pats.length === 1 &&
+        pats[0].regex.source === w128 &&
+        hits.some((h) => h.kind === "email" && h.value === "user@example.com") &&
+        hits.some((h) => h.kind === "custom" && h.value === w128) &&
+        !hits.some((h) => h.value === w13k);
+})());
+check("findHits: try/catch isolates throwing regex or match callback without killing remaining patterns", (() => {
+    const healthy = buildPatterns(ALL_ON);
+    const throwingRegexPat = {
+        kind: "custom",
+        regex: {
+            lastIndex: 0,
+            exec() { throw new RangeError("Maximum call stack size exceeded"); },
+        },
+    };
+    const throwingMatchPat = {
+        kind: "custom",
+        match() { throw new Error("boom"); },
+    };
+    setPatterns([throwingRegexPat, throwingMatchPat, ...healthy]);
+    let threw = false;
+    let hits = [];
+    try {
+        hits = findHits("mail user@example.com and ip 10.0.0.1");
+    }
+    catch {
+        threw = true;
+    }
+    return !threw &&
+        hits.some((h) => h.kind === "email") &&
+        hits.some((h) => h.kind === "ip");
 })());
 
 // -------------------------------------------------------------- fakeValue ----

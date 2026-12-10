@@ -79,7 +79,7 @@ function makePopup({
     if (navigatorPlatform) {
         Object.defineProperty(window.navigator, "platform", { value: navigatorPlatform, configurable: true });
     }
-    const store = { [SETTINGS_KEY]: structuredClone(settings) };
+    const store = settings == null ? {} : { [SETTINGS_KEY]: structuredClone(settings) };
     const sent = [];
     const msgListeners = [];
     const storageListeners = [];
@@ -631,6 +631,18 @@ async function ready(window) {
         contrastRatio("#636c76", "#161b22") >= 3.0 &&
         contrastRatio("#f0f4f8", "#636c76") >= 3.0 &&
         contrastRatio("#f0f4f8", "#0f766e") >= 3.0);
+}
+
+// --- 15. Fresh install defaults to solid mode -------------------------------
+{
+    const { dom, window, vcErrors } = makePopup({ settings: null });
+    try {
+        await ready(window);
+        check("fresh install: popup #mode defaults to 'solid'",
+            window.document.getElementById("mode").value === "solid");
+        check("no VirtualConsole errors (test 15)", vcErrors.length === 0);
+    }
+    finally { dom.window.close(); }
 }
 
 console.log(`popup.test.mjs: ${passed} passed, ${failed} failed`);

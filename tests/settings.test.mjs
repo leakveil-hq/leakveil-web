@@ -49,13 +49,15 @@ ${extractConst(src, "DEFAULT_SETTINGS")}
 ${extractStmt(src, "FORBIDDEN_KEYS")}
 ${extractStmt(src, "VALID_MODES")}
 ${extractStmt(src, "PATTERN_KEYS")}
+${extractStmt(src, "MAX_CUSTOM_WORDS")}
+${extractStmt(src, "MAX_CUSTOM_WORD_LEN")}
 ${extractFn(src, "hasOwn")}
 ${extractFn(src, "safeRevision")}
 ${extractFn(src, "normalizeHostname")}
 ${extractFn(src, "normalizePausedHosts")}
 ${extractFn(src, "normalizeSettings")}
 ${extra}
-return { DEFAULT_PROFILE, DEFAULT_SETTINGS, normalizeSettings${extra ? ", extra" : ""} };
+return { DEFAULT_PROFILE, DEFAULT_SETTINGS, MAX_CUSTOM_WORDS, MAX_CUSTOM_WORD_LEN, normalizeSettings${extra ? ", extra" : ""} };
 `)();
 }
 
@@ -80,12 +82,13 @@ ${extractStmt(bgSrc, "SETTINGS_KEY")}
 ${extractStmt(bgSrc, "CLICKBLUR_KEY")}
 ${extractStmt(bgSrc, "MAX_SELECTOR_LEN")}
 ${extractStmt(bgSrc, "MAX_SELECTORS_PER_ORIGIN")}
+${extractStmt(bgSrc, "MAX_CUSTOM_WORD_LEN")}
 function extractSeedDefaults() {
     const idx = ${JSON.stringify(bgSrc)}.indexOf("const defaults = {");
     const end = ${JSON.stringify(bgSrc)}.indexOf("};", idx);
     return new Function(${JSON.stringify(bgSrc)}.slice(idx, end + 2) + " return defaults;")();
 }
-return { SETTINGS_KEY, CLICKBLUR_KEY, MAX_SELECTOR_LEN, MAX_SELECTORS_PER_ORIGIN, defaults: extractSeedDefaults() };
+return { SETTINGS_KEY, CLICKBLUR_KEY, MAX_SELECTOR_LEN, MAX_SELECTORS_PER_ORIGIN, MAX_CUSTOM_WORD_LEN, defaults: extractSeedDefaults() };
 `)();
 
 let passed = 0, failed = 0;
@@ -119,9 +122,13 @@ check("schema parity: DEFAULT_SETTINGS core fields identical across popup, optio
     JSON.stringify(popupMod.DEFAULT_SETTINGS.profiles) === JSON.stringify(bgMod.defaults.profiles) &&
     JSON.stringify(optionsMod.DEFAULT_SETTINGS.profiles) === JSON.stringify(bgMod.defaults.profiles) &&
     JSON.stringify(contentMod.DEFAULT_SETTINGS.profiles) === JSON.stringify(bgMod.defaults.profiles));
-check("schema parity: selector limits match between options.js and background.js",
+check("schema parity: selector and custom word limits match across files",
     optionsMod.extra.MAX_SELECTOR_LEN === bgMod.MAX_SELECTOR_LEN &&
-    optionsMod.extra.MAX_SELECTORS_PER_ORIGIN === bgMod.MAX_SELECTORS_PER_ORIGIN);
+    optionsMod.extra.MAX_SELECTORS_PER_ORIGIN === bgMod.MAX_SELECTORS_PER_ORIGIN &&
+    popupMod.MAX_CUSTOM_WORD_LEN === 128 &&
+    optionsMod.MAX_CUSTOM_WORD_LEN === 128 &&
+    contentMod.MAX_CUSTOM_WORD_LEN === 128 &&
+    bgMod.MAX_CUSTOM_WORD_LEN === 128);
 
 // --- popup.loadSettings / readStoredSettingsStrict ---------------------------
 withChrome({ get: async () => ({ "leakveil:settings": { version: 1, activeProfileId: "x", profiles: { x: { name: "X" } } } }) });
@@ -160,7 +167,7 @@ withChrome({ get: async () => ({ "leakveil:settings": { version: 1, activeProfil
 const partialPopup = await popupMod.extra.loadSettings();
 check("popup: partial profile normalized with patterns/customWords/mode/enabled",
     partialPopup.profiles.x.enabled === true &&
-    partialPopup.profiles.x.mode === "blur" &&
+    partialPopup.profiles.x.mode === "solid" &&
     partialPopup.profiles.x.patterns?.apiKey === true &&
     Array.isArray(partialPopup.profiles.x.customWords));
 
@@ -204,7 +211,15 @@ for (const [label, mod] of [["popup", popupMod], ["options", optionsMod], ["cont
         res.profiles.clean.patterns.card === false &&
         !Object.prototype.hasOwnProperty.call(res.profiles.clean.patterns, "extra"));
     check(`${label}: non-boolean enabled and bogus mode fall back safely`,
-        res.profiles.clean.enabled === true && res.profiles.clean.mode === "blur");
+        res.profiles.clean.enabled === true && res.profiles.clean.mode === "solid");
+    const existingBlur = mod.normalizeSettings({ version: 1, activeProfileId: "default", profiles: { default: { name: "Default", mode: "blur" } } });
+    check(`${label}: preserves existing saved mode='blur'`, existingBlur.profiles.default.mode === "blur");
+    const filteredWords = mod.normalizeSettings({
+        version: 1, activeProfileId: "default",
+        profiles: { default: { customWords: ["x", "!!!", "a".repeat(129), "ValidWord"] } },
+    });
+    check(`${label}: drops 1-char, symbol-only, and >128-char custom words`,
+        JSON.stringify(filteredWords.profiles.default.customWords) === JSON.stringify(["ValidWord"]));
     check(`${label}: pausedHosts trimmed, lowercased, trailing dots stripped, deduplicated`,
         JSON.stringify(res.pausedHosts) === JSON.stringify(["example.test", "sub.test"]));
     check(`${label}: negative/NaN/Infinity/float revision clamped or reset`,

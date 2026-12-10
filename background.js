@@ -10,6 +10,8 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_SELECTOR_LEN = 512;
 const MAX_SELECTORS_PER_ORIGIN = 200;
 const MAX_ORIGINS = 500;
+const MAX_CLICKBLUR_BYTES = 2 * 1024 * 1024;
+const MAX_CUSTOM_WORD_LEN = 128;
 const MAX_BADGE_COUNT = 1_000_000;
 const HTTP_URL_PATTERNS = ["http", "https"].map((scheme) => `${scheme}://*/*`);
 
@@ -20,7 +22,29 @@ function isValidFrameId(id) {
     return Number.isInteger(id) && id >= 0;
 }
 function isExtensionPageSender(sender) {
-    return sender?.tab === undefined && (!chrome.runtime?.id || sender?.id === chrome.runtime.id);
+    if (!sender || !chrome.runtime?.id || sender.id !== chrome.runtime.id)
+        return false;
+    if (typeof chrome.runtime.getURL !== "function")
+        return false;
+    const rawBase = chrome.runtime.getURL("");
+    if (typeof rawBase !== "string" || !rawBase || typeof sender.url !== "string" || !sender.url)
+        return false;
+    const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+    if (!sender.url.startsWith(base))
+        return false;
+    try {
+        const baseUrl = new URL(base);
+        const senderUrl = new URL(sender.url);
+        if (!baseUrl.protocol.endsWith("-extension:"))
+            return false;
+        return senderUrl.protocol === baseUrl.protocol && senderUrl.origin === baseUrl.origin;
+    }
+    catch {
+        return false;
+    }
+}
+function utf8ByteLength(str) {
+    return typeof TextEncoder === "function" ? new TextEncoder().encode(str).length : str.length * 2;
 }
 function clampCount(raw) {
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0)
@@ -227,7 +251,7 @@ function enqueueBadgeOp(fn, persist = true) {
     return next;
 }
 let clickblurQueue = Promise.resolve();
-function enqueueClickblurWrite(mutator) {
+function enqueueClickblurWrite(mutator, { enforceByteCap = false } = {}) {
     const run = clickblurQueue.then(async () => {
         const res = await chrome.storage.local.get(CLICKBLUR_KEY);
         const raw = res?.[CLICKBLUR_KEY];
@@ -244,6 +268,9 @@ function enqueueClickblurWrite(mutator) {
             for (const [k, v] of Object.entries(all)) {
                 if (!FORBIDDEN_KEYS.has(k))
                     out[k] = v;
+            }
+            if (enforceByteCap && utf8ByteLength(JSON.stringify({ [CLICKBLUR_KEY]: out })) > MAX_CLICKBLUR_BYTES) {
+                return { ok: false, reason: "quota_limit" };
             }
             await chrome.storage.local.set({ [CLICKBLUR_KEY]: out });
         }
@@ -307,6 +334,17 @@ chrome.tabs?.onReplaced?.addListener?.((_addedTabId, removedTabId) => {
     }, true);
 });
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+        if (msg?.type === "leakveil:getTabBadgeCount" ||
+            msg?.type === "leakveil:removeClickblurSelector" ||
+            msg?.type === "leakveil:clearClickblurOrigin" ||
+            msg?.type === "leakveil:clearAllClickblur" ||
+            msg?.type === "leakveil:clearOriginClickblur" ||
+            msg?.type === "leakveil:rememberClickblur") {
+            sendResponse({ ok: false });
+        }
+        return false;
+    }
     if (msg?.type === "leakveil:getTabBadgeCount") {
         if (!isExtensionPageSender(sender) || !isValidTabId(msg.tabId)) {
             sendResponse({ ok: false });
@@ -489,7 +527,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             list.push(selector);
             all[origin] = list;
             return { changed: true, response: { ok: true } };
-        }).then(
+        }, { enforceByteCap: true }).then(
             (res) => sendResponse(res),
             () => sendResponse({ ok: false }),
         );
@@ -571,7 +609,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
             default: {
                 name: "Default",
                 enabled: true,
-                mode: "blur",
+                mode: "solid",
                 patterns: { apiKey: true, email: true, phone: true, ip: true, card: true },
                 customWords: [],
             },

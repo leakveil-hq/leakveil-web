@@ -3,11 +3,49 @@
  * Local-only DOM masking: scans text nodes for sensitive patterns and masks
  * them in place (blur / pixelate / solid / fake text). No network, no eval.
  */
-const BOOT_VEIL_CLASS = "leakveil-boot-veil";
 const BOOT_VEIL_TIMEOUT_MS = 250;
 let bootVeilLifted = false;
+let bootVeilApplied = false;
+let bootVeilPrevOpacity = "";
+let bootVeilPrevPriority = "";
 let bootVeilTimer = null;
 let bootVeilRootObserver = null;
+let internalMutationDepth = 0;
+let contextInvalidated = false;
+function withInternalMutation(fn) {
+    internalMutationDepth++;
+    try {
+        return fn();
+    }
+    finally {
+        internalMutationDepth--;
+    }
+}
+function isExtensionContextValid() {
+    if (contextInvalidated)
+        return false;
+    try {
+        return Boolean(typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id);
+    }
+    catch {
+        return false;
+    }
+}
+function isContextInvalidatedError(err) {
+    return /extension context invalidated/i.test(String(err?.message || err || ""));
+}
+function applyBootVeilToRoot(rootEl) {
+    if (!rootEl || !rootEl.style)
+        return;
+    if (!bootVeilApplied) {
+        bootVeilPrevOpacity = rootEl.style.getPropertyValue("opacity");
+        bootVeilPrevPriority = rootEl.style.getPropertyPriority("opacity");
+        bootVeilApplied = true;
+    }
+    withInternalMutation(() => {
+        rootEl.style.setProperty("opacity", "0", "important");
+    });
+}
 function liftBootVeil() {
     bootVeilLifted = true;
     if (bootVeilTimer !== null) {
@@ -18,23 +56,38 @@ function liftBootVeil() {
         bootVeilRootObserver.disconnect();
         bootVeilRootObserver = null;
     }
-    document.documentElement?.classList?.remove(BOOT_VEIL_CLASS);
+    if (bootVeilApplied && document.documentElement?.style) {
+        withInternalMutation(() => {
+            const st = document.documentElement.style;
+            if (bootVeilPrevOpacity)
+                st.setProperty("opacity", bootVeilPrevOpacity, bootVeilPrevPriority || "");
+            else
+                st.removeProperty("opacity");
+        });
+    }
+    bootVeilApplied = false;
 }
 function startBootVeil() {
     if (bootVeilLifted)
         return;
+    if (!isExtensionContextValid()) {
+        liftBootVeil();
+        return;
+    }
     if (document.documentElement) {
-        document.documentElement.classList?.add(BOOT_VEIL_CLASS);
+        applyBootVeilToRoot(document.documentElement);
     }
     else if (typeof MutationObserver === "function") {
         bootVeilRootObserver = new MutationObserver(() => {
-            if (bootVeilLifted) {
+            if (!isExtensionContextValid() || bootVeilLifted) {
                 bootVeilRootObserver?.disconnect();
                 bootVeilRootObserver = null;
+                if (!isExtensionContextValid())
+                    liftBootVeil();
                 return;
             }
             if (document.documentElement) {
-                document.documentElement.classList?.add(BOOT_VEIL_CLASS);
+                applyBootVeilToRoot(document.documentElement);
                 bootVeilRootObserver?.disconnect();
                 bootVeilRootObserver = null;
             }
@@ -47,7 +100,7 @@ startBootVeil();
 const DEFAULT_PROFILE = {
     name: "Default",
     enabled: true,
-    mode: "blur",
+    mode: "solid",
     patterns: { apiKey: true, email: true, phone: true, ip: true, card: true },
     customWords: [],
 };
@@ -60,6 +113,8 @@ const DEFAULT_SETTINGS = {
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_MODES = new Set(["blur", "pixelate", "solid", "fake"]);
 const PATTERN_KEYS = ["apiKey", "email", "phone", "ip", "card"];
+const MAX_CUSTOM_WORDS = 1000;
+const MAX_CUSTOM_WORD_LEN = 128;
 function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -107,7 +162,16 @@ function normalizeSettings(raw) {
             }
             const trimmedName = typeof prof.name === "string" ? prof.name.trim() : "";
             const customWords = Array.isArray(prof.customWords)
-                ? prof.customWords.filter((w) => typeof w === "string").map((w) => w.trim()).filter(Boolean)
+                ? prof.customWords
+                    .filter((w) => typeof w === "string")
+                    .map((w) => w.trim())
+                    .filter((w) => {
+                        if (!w || w.length > MAX_CUSTOM_WORD_LEN * 2)
+                            return false;
+                        const len = [...w].length;
+                        return len >= 2 && len <= MAX_CUSTOM_WORD_LEN && /[\p{L}\p{N}]/u.test(w);
+                    })
+                    .slice(0, MAX_CUSTOM_WORDS)
                 : [];
             normalizedProfiles[id] = {
                 name: trimmedName || id,
@@ -137,8 +201,6 @@ function normalizeSettings(raw) {
 }
 const SETTINGS_KEY = "leakveil:settings";
 const CLICKBLUR_KEY = "leakveil:clickblur"; // { [origin]: string[] }
-const REVEALED_ATTR = "data-leakveil-revealed";
-const MASK_TITLE = "Alt+Click to reveal/hide";
 function normalizeDigits(text) {
     return String(text).replace(/[\u0660-\u0669\u06F0-\u06F9]/g, (ch) => {
         const code = ch.charCodeAt(0);
@@ -542,7 +604,6 @@ function buildPatterns(p) {
             },
         });
     }
-    const MAX_CUSTOM_WORDS = 1000;
     const rawWords = Array.isArray(p?.customWords) ? p.customWords : [];
     const seenWords = new Set();
     const words = [];
@@ -550,7 +611,10 @@ function buildPatterns(p) {
         if (typeof entry !== "string")
             continue;
         const trimmed = entry.trim();
-        if ([...trimmed].length < 2)
+        if (!trimmed || trimmed.length > MAX_CUSTOM_WORD_LEN * 2)
+            continue;
+        const cpLen = [...trimmed].length;
+        if (cpLen < 2 || cpLen > MAX_CUSTOM_WORD_LEN)
             continue;
         if (!/[\p{L}\p{N}]/u.test(trimmed))
             continue;
@@ -565,10 +629,15 @@ function buildPatterns(p) {
     }
     words.sort((a, b) => b.length - a.length);
     if (words.length) {
-        out.push({
-            kind: "custom",
-            regex: new RegExp(words.map(escapeRe).join("|"), "giu"),
-        });
+        try {
+            out.push({
+                kind: "custom",
+                regex: new RegExp(words.map(escapeRe).join("|"), "giu"),
+            });
+        }
+        catch {
+            /* degrade gracefully without disabling built-in detectors */
+        }
     }
     return out;
 }
@@ -629,9 +698,34 @@ function fakeValue(kind, original) {
     return v;
 }
 // -------------------------------------------------------------- masking ----
-const MASK_ATTR = "data-leakveil";
 const MAX_SELECTOR_LEN = 512;
 const MAX_SELECTORS_PER_ORIGIN = 200;
+const SESSION_TOKEN = (() => {
+    try {
+        if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            const buf = new Uint8Array(6);
+            crypto.getRandomValues(buf);
+            return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+        }
+    }
+    catch {
+        /* fallback below */
+    }
+    return Math.floor(Math.random() * 0xffffffffffff).toString(16).padStart(12, "0");
+})();
+const CLS_MASK = `c${SESSION_TOKEN}0`;
+const modeClasses = {
+    blur: `c${SESSION_TOKEN}1`,
+    pixelate: `c${SESSION_TOKEN}2`,
+    solid: `c${SESSION_TOKEN}3`,
+    fake: `c${SESSION_TOKEN}4`,
+};
+const ALL_MODE_CLASSES = Object.values(modeClasses);
+const CLS_CLICKBLUR = `c${SESSION_TOKEN}5`;
+const CLS_MANUALBLUR = `c${SESSION_TOKEN}6`;
+const CLS_PICK_HIGHLIGHT = `c${SESSION_TOKEN}7`;
+const STYLE_EL_ID = `s${SESSION_TOKEN}`;
+const PANIC_OVERLAY_ID = `p${SESSION_TOKEN}`;
 function upperTag(el) {
     return el && typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
 }
@@ -640,32 +734,156 @@ function parentComposed(el) {
         return null;
     return el.parentElement || (el.getRootNode?.()?.host ?? null);
 }
-function closestComposed(el, selector) {
+// Extension-isolated registries & state (never trust page-writable DOM attributes)
+const originalMaskText = new WeakMap();
+const maskGroups = new WeakMap(); // span -> span[] for split-element matches
+const revealedMeta = new WeakMap(); // el -> { modeClass, fakeText, ... }
+const ownedMaskSpans = new Set();
+const ownedReadonlyInputs = new Set();
+const ownedClickBlurEls = new Set();
+const ownedManualBlurEls = new Set();
+const revealedMaskEls = new WeakSet();
+const spanKindMap = new WeakMap();
+const spanModeMap = new WeakMap();
+const expectedMaskText = new WeakMap();
+const expectedMaskCanvas = new WeakMap();
+const savedInlineStyles = new WeakMap();
+const inlineHardenedEls = new WeakSet();
+function isOwnedAutoMask(el) {
+    return Boolean(el && (ownedMaskSpans.has(el) || ownedReadonlyInputs.has(el)));
+}
+function isOwnedProtected(el) {
+    return Boolean(el && (ownedMaskSpans.has(el) || ownedReadonlyInputs.has(el) || ownedClickBlurEls.has(el) || ownedManualBlurEls.has(el)));
+}
+function closestOwnedComposed(el, pred) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-        if (cur.matches?.(selector))
+        if (pred(cur))
             return cur;
         cur = parentComposed(cur);
     }
     return null;
 }
-// Original text of every masked span, kept in extension-world state (never in
-// the DOM) so rescans can restore the page exactly, in every mode.
-const originalMaskText = new WeakMap();
-const maskGroups = new WeakMap(); // span -> span[] for split-element matches
-const revealedMeta = new WeakMap(); // el -> { modeClass, fakeText }
-const modeClasses = {
-    blur: "lv-mode-blur",
-    pixelate: "lv-mode-pixelate",
-    solid: "lv-mode-solid",
-    fake: "lv-mode-fake",
-};
-const ALL_MODE_CLASSES = Object.values(modeClasses);
+function isElementInRoot(el, root) {
+    if (!el || !root)
+        return false;
+    if (root === document)
+        return el.getRootNode?.() === document;
+    if (root instanceof ShadowRoot)
+        return el.getRootNode?.() === root;
+    return el === root || Boolean(root.contains?.(el));
+}
+function pruneDisconnectedOwned() {
+    let pruned = false;
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (!el.isConnected) {
+            ownedMaskSpans.delete(el);
+            originalMaskText.delete(el);
+            maskGroups.delete(el);
+            revealedMeta.delete(el);
+            expectedMaskText.delete(el);
+            expectedMaskCanvas.delete(el);
+            spanKindMap.delete(el);
+            spanModeMap.delete(el);
+            pruned = true;
+        }
+    }
+    for (const el of Array.from(ownedReadonlyInputs)) {
+        if (!el.isConnected) {
+            ownedReadonlyInputs.delete(el);
+            spanKindMap.delete(el);
+            spanModeMap.delete(el);
+            revealedMeta.delete(el);
+            savedInlineStyles.delete(el);
+            pruned = true;
+        }
+    }
+    for (const el of Array.from(ownedClickBlurEls)) {
+        if (!el.isConnected) {
+            ownedClickBlurEls.delete(el);
+            if (!ownedManualBlurEls.has(el))
+                savedInlineStyles.delete(el);
+            pruned = true;
+        }
+    }
+    for (const el of Array.from(ownedManualBlurEls)) {
+        if (!el.isConnected) {
+            ownedManualBlurEls.delete(el);
+            if (!ownedClickBlurEls.has(el))
+                savedInlineStyles.delete(el);
+            pruned = true;
+        }
+    }
+    return pruned;
+}
+const PROTECTED_STYLE_PROPS = [
+    "background",
+    "color",
+    "-webkit-text-fill-color",
+    "text-shadow",
+    "user-select",
+    "forced-color-adjust",
+    "filter",
+    "-webkit-filter",
+];
+function setProtectedStyleProp(el, prop, value, isPageOwned) {
+    if (!el || !el.style)
+        return false;
+    if (isPageOwned) {
+        let map = savedInlineStyles.get(el);
+        if (!map) {
+            map = new Map();
+            savedInlineStyles.set(el, map);
+        }
+        if (!map.has(prop)) {
+            map.set(prop, {
+                value: el.style.getPropertyValue(prop),
+                priority: el.style.getPropertyPriority(prop),
+            });
+        }
+    }
+    if (el.style.getPropertyValue(prop) === value && el.style.getPropertyPriority(prop) === "important")
+        return false;
+    withInternalMutation(() => {
+        el.style.setProperty(prop, value, "important");
+    });
+    inlineHardenedEls.add(el);
+    return true;
+}
+function clearProtectedStyleProps(el, isPageOwned) {
+    if (!el || !el.style)
+        return;
+    inlineHardenedEls.delete(el);
+    if (!isPageOwned) {
+        withInternalMutation(() => {
+            for (const prop of PROTECTED_STYLE_PROPS)
+                el.style.removeProperty(prop);
+        });
+        return;
+    }
+    const saved = savedInlineStyles.get(el);
+    if (!saved)
+        return;
+    savedInlineStyles.delete(el);
+    withInternalMutation(() => {
+        for (const [prop, orig] of saved.entries()) {
+            if (orig.value)
+                el.style.setProperty(prop, orig.value, orig.priority || "");
+            else
+                el.style.removeProperty(prop);
+        }
+    });
+}
+function solidMaskText(original) {
+    return Array.from(String(original), (ch) => (ch === "\n" || ch === "\r" ? ch : "\u2022")).join("");
+}
+function blurMaskText(original) {
+    return Array.from(String(original), (ch) => (/\s/.test(ch) ? ch : "x")).join("");
+}
 const LEAKVEIL_STYLE_CSS = `
-    html.leakveil-boot-veil { opacity: 0 !important; }
-    .leakveil-masked { border-radius: 3px; }
-    .leakveil-masked.lv-mode-blur { filter: blur(5px) !important; -webkit-filter: blur(5px) !important; }
-    .leakveil-masked.lv-mode-solid {
+    .${CLS_MASK} { border-radius: 3px; }
+    .${CLS_MASK}.${modeClasses.blur} { filter: blur(5px) !important; -webkit-filter: blur(5px) !important; user-select: none !important; }
+    .${CLS_MASK}.${modeClasses.solid} {
       background: #1a1a1a !important;
       color: transparent !important;
       -webkit-text-fill-color: transparent !important;
@@ -673,25 +891,21 @@ const LEAKVEIL_STYLE_CSS = `
       user-select: none !important;
       forced-color-adjust: none !important; /* high-contrast mode must not reveal the text */
     }
-    .leakveil-masked.lv-mode-solid * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; forced-color-adjust: none !important; }
-    .leakveil-masked.lv-mode-pixelate { display: inline; }
-    .leakveil-masked.lv-mode-pixelate canvas { display: inline-block; vertical-align: baseline; }
-    .leakveil-masked.lv-mode-fake { border-radius: 3px; }
-    .leakveil-clickblurred {
+    .${CLS_MASK}.${modeClasses.solid} * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; forced-color-adjust: none !important; }
+    .${CLS_MASK}.${modeClasses.pixelate} { display: inline; }
+    .${CLS_MASK}.${modeClasses.pixelate} canvas { display: inline-block; vertical-align: baseline; }
+    .${CLS_MASK}.${modeClasses.fake} { border-radius: 3px; }
+    .${CLS_CLICKBLUR} {
       filter: blur(8px) !important;
       -webkit-filter: blur(8px) !important;
       pointer-events: auto;
     }
-    .leakveil-manual-blur {
+    .${CLS_MANUALBLUR} {
       filter: blur(10px) !important;
       -webkit-filter: blur(10px) !important;
       pointer-events: auto;
     }
-    [data-leakveil-revealed="1"] {
-      filter: none !important;
-      -webkit-filter: none !important;
-    }
-    .leakveil-pick-highlight {
+    .${CLS_PICK_HIGHLIGHT} {
       outline: 2px solid #ff5f56 !important;
       outline-offset: 1px !important;
       cursor: crosshair !important;
@@ -699,38 +913,50 @@ const LEAKVEIL_STYLE_CSS = `
   `;
 let leakveilStyleEl = null; // private reference: a page-owned element with the same id must not disable us
 const shadowStyleEls = new WeakMap(); // ShadowRoot -> injected <style> element
+const injectedShadowStyles = new Set();
 function injectStyles(root = document) {
+    if (!isExtensionContextValid())
+        return;
     if (root instanceof ShadowRoot) {
         const existing = shadowStyleEls.get(root);
         if (existing && existing.isConnected) {
-            if (existing.disabled)
-                existing.disabled = false;
-            if (existing.textContent !== LEAKVEIL_STYLE_CSS)
-                existing.textContent = LEAKVEIL_STYLE_CSS;
+            withInternalMutation(() => {
+                if (existing.disabled)
+                    existing.disabled = false;
+                if (existing.textContent !== LEAKVEIL_STYLE_CSS)
+                    existing.textContent = LEAKVEIL_STYLE_CSS;
+            });
             return;
         }
         const style = document.createElement("style");
-        style.id = "leakveil-styles";
+        style.id = STYLE_EL_ID;
         style.textContent = LEAKVEIL_STYLE_CSS;
         shadowStyleEls.set(root, style);
-        root.appendChild(style);
+        injectedShadowStyles.add(style);
+        withInternalMutation(() => {
+            root.appendChild(style);
+        });
         return;
     }
     if (leakveilStyleEl && leakveilStyleEl.isConnected) {
-        if (leakveilStyleEl.disabled)
-            leakveilStyleEl.disabled = false;
-        if (leakveilStyleEl.textContent !== LEAKVEIL_STYLE_CSS)
-            leakveilStyleEl.textContent = LEAKVEIL_STYLE_CSS;
+        withInternalMutation(() => {
+            if (leakveilStyleEl.disabled)
+                leakveilStyleEl.disabled = false;
+            if (leakveilStyleEl.textContent !== LEAKVEIL_STYLE_CSS)
+                leakveilStyleEl.textContent = LEAKVEIL_STYLE_CSS;
+        });
         return;
     }
     const style = document.createElement("style");
-    style.id = "leakveil-styles";
+    style.id = STYLE_EL_ID;
     const target = document.head || document.documentElement;
     if (!target)
         return;
     leakveilStyleEl = style;
     style.textContent = LEAKVEIL_STYLE_CSS;
-    target.appendChild(style);
+    withInternalMutation(() => {
+        target.appendChild(style);
+    });
 }
 let sharedMeasureCanvas = null;
 let sharedMeasureCtx = null;
@@ -759,6 +985,10 @@ function scheduleRafPixelate(items) {
         return;
     const run = () => {
         rafPixelateId = null;
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         const batch = rafPixelateQueue;
         rafPixelateQueue = [];
         if (!batch.length || !autoEnabled || currentMode !== "pixelate")
@@ -832,13 +1062,18 @@ function readPixelateStyle(parent) {
 }
 function pixelateSpan(span, text, precomputedStyle) {
     // Canvas can fail silently (getContext returns null in locked-down
-    // environments). Never leave a lv-mode-pixelate span without its canvas:
-    // it would show the secret in cleartext. Fail closed to solid instead.
+    // environments). Never leave a pixelate span without its canvas or with
+    // cleartext: fail closed to redacted solid text instead.
     const failClosed = () => {
-        if (!span.textContent && text)
-            span.textContent = text;
-        span.classList.remove(modeClasses.pixelate);
-        span.classList.add(modeClasses.solid);
+        const redacted = solidMaskText(text);
+        withInternalMutation(() => {
+            span.textContent = redacted;
+            span.classList.remove(modeClasses.pixelate);
+            span.classList.add(CLS_MASK, modeClasses.solid);
+        });
+        spanModeMap.set(span, "solid");
+        expectedMaskText.set(span, redacted);
+        expectedMaskCanvas.delete(span);
     };
     if (/[\r\n]/.test(text) || precomputedStyle === null)
         return failClosed();
@@ -886,10 +1121,15 @@ function pixelateSpan(span, text, precomputedStyle) {
         crush.ctx.clearRect(0, 0, crush.canvas.width, crush.canvas.height);
         c.style.width = `${w}px`;
         c.style.height = `${h}px`;
-        span.classList.remove(modeClasses.solid);
-        span.classList.add(modeClasses.pixelate);
-        span.textContent = "";
-        span.appendChild(c);
+        withInternalMutation(() => {
+            span.classList.remove(modeClasses.solid);
+            span.classList.add(CLS_MASK, modeClasses.pixelate);
+            span.textContent = "";
+            span.appendChild(c);
+        });
+        spanModeMap.set(span, "pixelate");
+        expectedMaskCanvas.set(span, c);
+        expectedMaskText.delete(span);
     }
     catch {
         // fall back to solid if canvas fails
@@ -902,7 +1142,7 @@ function flushDeferredPixelate(queue) {
     // Batch all computed style reads before DOM/canvas writes to avoid interleaved layout thrashing.
     const styleCache = new Map();
     for (const item of queue) {
-        if (!item.span.isConnected || !item.span.hasAttribute(MASK_ATTR) || item.span.getAttribute(REVEALED_ATTR) === "1")
+        if (!item.span.isConnected || !ownedMaskSpans.has(item.span) || revealedMaskEls.has(item.span))
             continue;
         const parent = item.span.parentElement;
         if (!styleCache.has(parent)) {
@@ -915,45 +1155,71 @@ function flushDeferredPixelate(queue) {
         }
     }
     for (const item of queue) {
-        if (!item.span.isConnected || !item.span.hasAttribute(MASK_ATTR) || item.span.getAttribute(REVEALED_ATTR) === "1")
+        if (!item.span.isConnected || !ownedMaskSpans.has(item.span) || revealedMaskEls.has(item.span))
             continue;
         pixelateSpan(item.span, item.text, styleCache.get(item.span.parentElement));
     }
 }
 function maskNode(node, start, end, kind, mode, opts = {}) {
-    const safeMode = Object.prototype.hasOwnProperty.call(modeClasses, mode) ? mode : "blur";
+    const safeMode = hasOwn(modeClasses, mode) ? mode : "solid";
     const full = node.nodeValue || "";
     const matched = full.slice(start, end);
-    const target = start > 0 ? node.splitText(start) : node;
-    if (end - start < (target.nodeValue || "").length)
-        target.splitText(end - start);
+    let target;
+    withInternalMutation(() => {
+        target = start > 0 ? node.splitText(start) : node;
+        if (end - start < (target.nodeValue || "").length)
+            target.splitText(end - start);
+    });
     const span = document.createElement("span");
     originalMaskText.set(span, matched);
-    span.className = `leakveil-masked ${modeClasses[safeMode]}`;
-    span.setAttribute(MASK_ATTR, kind);
-    span.title = MASK_TITLE;
+    ownedMaskSpans.add(span);
+    spanKindMap.set(span, kind);
     if (safeMode === "fake") {
-        span.textContent = opts.fakeTextOverride !== undefined
+        const fakeText = opts.fakeTextOverride !== undefined
             ? opts.fakeTextOverride
             : fakeValue(kind, matched);
+        span.className = `${CLS_MASK} ${modeClasses.fake}`;
+        span.textContent = fakeText;
+        spanModeMap.set(span, "fake");
+        expectedMaskText.set(span, fakeText);
     }
     else if (safeMode === "pixelate") {
-        span.textContent = matched;
+        const placeholder = solidMaskText(matched);
+        span.className = `${CLS_MASK} ${modeClasses.solid}`;
+        span.textContent = placeholder;
+        spanModeMap.set(span, "solid");
+        expectedMaskText.set(span, placeholder);
         if (deferredPixelateQueue !== null) {
-            span.className = `leakveil-masked ${modeClasses.solid}`;
-            target.parentNode?.replaceChild(span, target);
+            withInternalMutation(() => {
+                target.parentNode?.replaceChild(span, target);
+            });
             deferredPixelateQueue.push({ span, text: matched });
         }
         else {
-            target.parentNode?.replaceChild(span, target);
+            withInternalMutation(() => {
+                target.parentNode?.replaceChild(span, target);
+            });
             pixelateSpan(span, matched);
         }
         return span;
     }
-    else {
-        span.textContent = matched;
+    else if (safeMode === "blur") {
+        const redacted = blurMaskText(matched);
+        span.className = `${CLS_MASK} ${modeClasses.blur}`;
+        span.textContent = redacted;
+        spanModeMap.set(span, "blur");
+        expectedMaskText.set(span, redacted);
     }
-    target.parentNode?.replaceChild(span, target);
+    else {
+        const redacted = solidMaskText(matched);
+        span.className = `${CLS_MASK} ${modeClasses.solid}`;
+        span.textContent = redacted;
+        spanModeMap.set(span, "solid");
+        expectedMaskText.set(span, redacted);
+    }
+    withInternalMutation(() => {
+        target.parentNode?.replaceChild(span, target);
+    });
     return span;
 }
 // -------------------------------------------------------------- scanning ----
@@ -989,11 +1255,19 @@ const INLINE_PASSTHROUGH_TAGS = new Set([
     "SAMP", "VAR", "BDI", "BDO", "WBR", "INS", "DEL",
 ]);
 const READONLY_INPUT_TYPES = new Set(["", "text", "search", "email", "tel", "url", "number"]);
-const MASK_OR_REVEALED_SELECTOR = `[${MASK_ATTR}], [${REVEALED_ATTR}], .leakveil-clickblurred, .leakveil-manual-blur`;
 let patterns = [];
-let currentMode = "blur";
+let currentMode = "solid";
 let autoEnabled = false;
 let sitePaused = false;
+function hasSkippedTagAncestor(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+        if (SKIP_TAGS.has(upperTag(cur)))
+            return true;
+        cur = parentComposed(cur);
+    }
+    return false;
+}
 function isSkippedAncestor(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
@@ -1038,9 +1312,9 @@ function textNodesIn(root, out) {
             const el = t.parentElement || (p && p.nodeType === 11 ? p.host : null);
             if (!el)
                 return NodeFilter.FILTER_REJECT;
-            if (t.parentElement && t.parentElement.closest?.(MASK_OR_REVEALED_SELECTOR))
+            if (t.parentElement && closestOwnedComposed(t.parentElement, isOwnedProtected))
                 return NodeFilter.FILTER_REJECT;
-            if (p && p.nodeType === 11 && el.closest?.(MASK_OR_REVEALED_SELECTOR))
+            if (p && p.nodeType === 11 && closestOwnedComposed(el, isOwnedProtected))
                 return NodeFilter.FILTER_REJECT;
             if (isSkippedAncestor(el))
                 return NodeFilter.FILTER_REJECT;
@@ -1056,60 +1330,65 @@ function findHits(text) {
     const scanText = normalizeDigits(text);
     const hits = [];
     for (const p of patterns) {
-        if (p.requiresChar && !scanText.includes(p.requiresChar))
-            continue;
-        if (p.requiresSubstring && !scanText.includes(p.requiresSubstring))
-            continue;
-        if (p.requiresAnyChar && !p.requiresAnyChar.some((ch) => scanText.includes(ch)))
-            continue;
-        if (p.requiresRegex && !p.requiresRegex.test(scanText))
-            continue;
-        if (typeof p.match === "function") {
-            p.match(scanText, (s, e) => {
-                hits.push({ s, e, ms: s, me: e, kind: p.kind });
-            });
-            continue;
-        }
-        p.regex.lastIndex = 0;
-        let m;
-        let validHits = 0;
-        let zeroWidthGuard = 0;
-        while ((m = p.regex.exec(scanText)) && validHits < 10000) {
-            if (!m[0]) {
-                if (++zeroWidthGuard > 100)
-                    break;
-                p.regex.lastIndex++;
+        try {
+            if (p.requiresChar && !scanText.includes(p.requiresChar))
+                continue;
+            if (p.requiresSubstring && !scanText.includes(p.requiresSubstring))
+                continue;
+            if (p.requiresAnyChar && !p.requiresAnyChar.some((ch) => scanText.includes(ch)))
+                continue;
+            if (p.requiresRegex && !p.requiresRegex.test(scanText))
+                continue;
+            if (typeof p.match === "function") {
+                p.match(scanText, (s, e) => {
+                    hits.push({ s, e, ms: s, me: e, kind: p.kind });
+                });
                 continue;
             }
-            const hasValueGroup = typeof p.valueGroup === "number";
-            const val = hasValueGroup ? m[p.valueGroup] : m[0];
-            if (!val) {
+            p.regex.lastIndex = 0;
+            let m;
+            let validHits = 0;
+            let zeroWidthGuard = 0;
+            while ((m = p.regex.exec(scanText)) && validHits < 10000) {
+                if (!m[0]) {
+                    if (++zeroWidthGuard > 100)
+                        break;
+                    p.regex.lastIndex++;
+                    continue;
+                }
+                const hasValueGroup = typeof p.valueGroup === "number";
+                const val = hasValueGroup ? m[p.valueGroup] : m[0];
+                if (!val) {
+                    if (m.index === p.regex.lastIndex)
+                        p.regex.lastIndex++;
+                    continue;
+                }
+                const prefixLen = (typeof p.prefixGroup === "number" && m[p.prefixGroup])
+                    ? m[p.prefixGroup].length
+                    : 0;
+                const start = m.index + (hasValueGroup ? prefixLen : 0);
+                const end = start + val.length;
+                const ms = hasValueGroup ? m.index : start;
+                const me = hasValueGroup ? m.index + m[0].length : end;
+                if (!p.validator || p.validator(val, m, scanText)) {
+                    hits.push({ s: start, e: end, ms, me, kind: p.kind });
+                    validHits++;
+                }
+                else if (p.rewindOnReject) {
+                    let next = m.index + 1;
+                    if (/[A-Za-z0-9_]/.test(scanText[m.index])) {
+                        while (next < scanText.length && /[A-Za-z0-9_]/.test(scanText[next]))
+                            next++;
+                    }
+                    if (next < p.regex.lastIndex)
+                        p.regex.lastIndex = next;
+                }
                 if (m.index === p.regex.lastIndex)
                     p.regex.lastIndex++;
-                continue;
             }
-            const prefixLen = (typeof p.prefixGroup === "number" && m[p.prefixGroup])
-                ? m[p.prefixGroup].length
-                : 0;
-            const start = m.index + (hasValueGroup ? prefixLen : 0);
-            const end = start + val.length;
-            const ms = hasValueGroup ? m.index : start;
-            const me = hasValueGroup ? m.index + m[0].length : end;
-            if (!p.validator || p.validator(val, m, scanText)) {
-                hits.push({ s: start, e: end, ms, me, kind: p.kind });
-                validHits++;
-            }
-            else if (p.rewindOnReject) {
-                let next = m.index + 1;
-                if (/[A-Za-z0-9_]/.test(scanText[m.index])) {
-                    while (next < scanText.length && /[A-Za-z0-9_]/.test(scanText[next]))
-                        next++;
-                }
-                if (next < p.regex.lastIndex)
-                    p.regex.lastIndex = next;
-            }
-            if (m.index === p.regex.lastIndex)
-                p.regex.lastIndex++;
+        }
+        catch {
+            /* isolate pattern engine error so remaining detectors continue working */
         }
     }
     if (!hits.length)
@@ -1196,7 +1475,8 @@ function collectInlineRuns(container) {
                 if (SKIP_TAGS.has(tag) ||
                     child.isContentEditable ||
                     child.shadowRoot ||
-                    child.matches?.(MASK_OR_REVEALED_SELECTOR) ||
+                    isOwnedProtected(child) ||
+                    revealedMaskEls.has(child) ||
                     !INLINE_PASSTHROUGH_TAGS.has(tag)) {
                     flush();
                 }
@@ -1239,43 +1519,54 @@ function replaceWithMergedText(el, text) {
         return;
     const prev = el.previousSibling;
     const next = el.nextSibling;
-    if (prev && prev.nodeType === Node.TEXT_NODE) {
-        let combined = (prev.nodeValue || "") + text;
-        if (next && next.nodeType === Node.TEXT_NODE) {
-            combined += (next.nodeValue || "");
-            parent.removeChild(next);
+    withInternalMutation(() => {
+        if (prev && prev.nodeType === Node.TEXT_NODE) {
+            let combined = (prev.nodeValue || "") + text;
+            if (next && next.nodeType === Node.TEXT_NODE) {
+                combined += (next.nodeValue || "");
+                parent.removeChild(next);
+            }
+            prev.nodeValue = combined;
+            parent.removeChild(el);
         }
-        prev.nodeValue = combined;
-        parent.removeChild(el);
-    }
-    else if (next && next.nodeType === Node.TEXT_NODE) {
-        next.nodeValue = text + (next.nodeValue || "");
-        parent.removeChild(el);
-    }
-    else {
-        el.replaceWith(document.createTextNode(text));
-    }
+        else if (next && next.nodeType === Node.TEXT_NODE) {
+            next.nodeValue = text + (next.nodeValue || "");
+            parent.removeChild(el);
+        }
+        else {
+            el.replaceWith(document.createTextNode(text));
+        }
+    });
 }
 function stripAutoMaskFromElement(el, keepManualClick = true) {
     const meta = revealedMeta.get(el);
-    const hasManual = keepManualClick && (el.classList.contains("leakveil-manual-blur") || Boolean(meta?.hadManual));
-    const hasClick = keepManualClick && (el.classList.contains("leakveil-clickblurred") || Boolean(meta?.hadClick));
+    const hasManual = keepManualClick && (ownedManualBlurEls.has(el) || Boolean(meta?.hadManual));
+    const hasClick = keepManualClick && (ownedClickBlurEls.has(el) || Boolean(meta?.hadClick));
+    ownedMaskSpans.delete(el);
+    expectedMaskText.delete(el);
+    expectedMaskCanvas.delete(el);
+    spanKindMap.delete(el);
+    spanModeMap.delete(el);
+    clearProtectedStyleProps(el, true);
     if (hasManual || hasClick) {
         const orig = originalMaskText.get(el);
-        el.removeAttribute(MASK_ATTR);
-        el.removeAttribute(REVEALED_ATTR);
-        el.classList.remove("leakveil-masked", ...ALL_MODE_CLASSES);
-        if (hasManual)
-            el.classList.add("leakveil-manual-blur");
-        if (hasClick)
-            el.classList.add("leakveil-clickblurred");
-        if (orig !== undefined)
-            el.textContent = orig;
+        withInternalMutation(() => {
+            el.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES);
+            if (hasManual) {
+                el.classList.add(CLS_MANUALBLUR);
+                ownedManualBlurEls.add(el);
+            }
+            if (hasClick) {
+                el.classList.add(CLS_CLICKBLUR);
+                ownedClickBlurEls.add(el);
+            }
+            if (orig !== undefined)
+                el.textContent = orig;
+        });
         originalMaskText.delete(el);
         maskGroups.delete(el);
         revealedMeta.delete(el);
-        if (!el.hasAttribute("title"))
-            el.setAttribute("title", MASK_TITLE);
+        revealedMaskEls.delete(el);
         return;
     }
     const parent = el.parentNode;
@@ -1285,31 +1576,36 @@ function stripAutoMaskFromElement(el, keepManualClick = true) {
     originalMaskText.delete(el);
     maskGroups.delete(el);
     revealedMeta.delete(el);
+    revealedMaskEls.delete(el);
     if (original !== undefined) {
         replaceWithMergedText(el, original);
     }
     else {
-        while (el.firstChild)
-            parent.insertBefore(el.firstChild, el);
-        parent.removeChild(el);
+        withInternalMutation(() => {
+            while (el.firstChild)
+                parent.insertBefore(el.firstChild, el);
+            parent.removeChild(el);
+        });
     }
 }
 function unwrapBrokenSplitGroups(container) {
     const seenGroups = new Set();
-    container.querySelectorAll(`[${MASK_ATTR}]`).forEach((el) => {
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (!isElementInRoot(el, container))
+            continue;
         const grp = maskGroups.get(el);
         if (!grp || seenGroups.has(grp))
-            return;
+            continue;
         seenGroups.add(grp);
         if (grp.every((m) => m.isConnected))
-            return;
+            continue;
         for (const m of grp) {
             maskGroups.delete(m);
-            if (!m.isConnected || m.getAttribute(REVEALED_ATTR) === "1")
+            if (!m.isConnected || revealedMaskEls.has(m))
                 continue;
             stripAutoMaskFromElement(m, true);
         }
-    });
+    }
 }
 function scanInlineGroups(root) {
     const doc = root instanceof Document ? root : root.ownerDocument;
@@ -1344,8 +1640,8 @@ function scanInlineGroups(root) {
         if (!connected)
             continue;
         if (isShadow
-            ? isSkippedAncestor(container.host)
-            : (isSkippedAncestor(container) || container.closest?.(MASK_OR_REVEALED_SELECTOR))) {
+            ? (isSkippedAncestor(container.host) || closestOwnedComposed(container.host, isOwnedProtected))
+            : (isSkippedAncestor(container) || closestOwnedComposed(container, isOwnedProtected))) {
             continue;
         }
         unwrapBrokenSplitGroups(container);
@@ -1427,82 +1723,104 @@ function isEligibleReadonlyInput(el) {
     return tag === "TEXTAREA" && el.readOnly && !el.disabled;
 }
 function unmaskReadonlyInput(inp) {
-    inp.removeAttribute(MASK_ATTR);
-    inp.removeAttribute(REVEALED_ATTR);
-    inp.classList.remove("leakveil-masked", ...ALL_MODE_CLASSES);
-    if (inp.getAttribute("title") === MASK_TITLE &&
-        !inp.classList.contains("leakveil-manual-blur") &&
-        !inp.classList.contains("leakveil-clickblurred")) {
-        inp.removeAttribute("title");
+    ownedReadonlyInputs.delete(inp);
+    spanKindMap.delete(inp);
+    spanModeMap.delete(inp);
+    clearProtectedStyleProps(inp, true);
+    withInternalMutation(() => {
+        inp.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES);
+    });
+    if (!ownedClickBlurEls.has(inp) && !ownedManualBlurEls.has(inp)) {
+        revealedMaskEls.delete(inp);
+        revealedMeta.delete(inp);
     }
 }
 function scanReadonlyInputs(root) {
     const candidates = new Set();
     const consider = (el) => {
-        const tag = upperTag(el);
-        if (isEligibleReadonlyInput(el) ||
-            ((tag === "INPUT" || tag === "TEXTAREA") && (el.hasAttribute(MASK_ATTR) || el.hasAttribute(REVEALED_ATTR)))) {
+        if (isEligibleReadonlyInput(el) || ownedReadonlyInputs.has(el)) {
             candidates.add(el);
         }
     };
     if (root.nodeType === Node.ELEMENT_NODE)
         consider(root);
-    root.querySelectorAll?.(
-        `input[readonly], textarea[readonly], input[${MASK_ATTR}], textarea[${MASK_ATTR}], input[${REVEALED_ATTR}], textarea[${REVEALED_ATTR}]`,
-    ).forEach((el) => consider(el));
+    root.querySelectorAll?.("input[readonly], textarea[readonly]").forEach((el) => consider(el));
+    for (const el of ownedReadonlyInputs) {
+        if (isElementInRoot(el, root))
+            candidates.add(el);
+    }
     let count = 0;
     for (const inp of candidates) {
-        if (!inp.isConnected)
-            continue;
-        if (inp.isContentEditable || isSkippedAncestor(parentComposed(inp))) {
-            if (inp.hasAttribute(MASK_ATTR)) {
+        if (!inp.isConnected) {
+            if (ownedReadonlyInputs.has(inp))
                 unmaskReadonlyInput(inp);
-                revealedMeta.delete(inp);
+            continue;
+        }
+        const anc = parentComposed(inp);
+        if (hasSkippedTagAncestor(anc)) {
+            if (ownedReadonlyInputs.has(inp)) {
+                unmaskReadonlyInput(inp);
                 count++;
             }
             continue;
         }
         const val = inp.value || "";
         const hits = val.trim() ? findHits(val) : [];
-        if (inp.hasAttribute(MASK_ATTR)) {
+        if (ownedReadonlyInputs.has(inp)) {
             if (!isEligibleReadonlyInput(inp) || !hits.length) {
                 unmaskReadonlyInput(inp);
-                revealedMeta.delete(inp);
                 count++;
                 continue;
             }
-            if (inp.getAttribute(REVEALED_ATTR) === "1") {
+            const targetMode = currentMode === "solid" ? "solid" : "blur";
+            const modeCls = modeClasses[targetMode];
+            if (revealedMaskEls.has(inp)) {
                 const meta = revealedMeta.get(inp);
                 if (meta && meta.revealedValue !== undefined && val !== meta.revealedValue) {
-                    inp.removeAttribute(REVEALED_ATTR);
+                    revealedMaskEls.delete(inp);
                     revealedMeta.delete(inp);
-                    const modeCls = currentMode === "solid" ? modeClasses.solid : modeClasses.blur;
-                    inp.classList.remove(...ALL_MODE_CLASSES);
-                    inp.classList.add("leakveil-masked", modeCls);
-                    if (meta.hadManual)
-                        inp.classList.add("leakveil-manual-blur");
-                    if (meta.hadClick)
-                        inp.classList.add("leakveil-clickblurred");
-                    inp.setAttribute(MASK_ATTR, hits[0].kind);
-                    if (!inp.hasAttribute("title"))
-                        inp.setAttribute("title", MASK_TITLE);
+                    withInternalMutation(() => {
+                        inp.classList.remove(...ALL_MODE_CLASSES);
+                        inp.classList.add(CLS_MASK, modeCls);
+                        if (meta.hadManual) {
+                            inp.classList.add(CLS_MANUALBLUR);
+                            ownedManualBlurEls.add(inp);
+                        }
+                        if (meta.hadClick) {
+                            inp.classList.add(CLS_CLICKBLUR);
+                            ownedClickBlurEls.add(inp);
+                        }
+                    });
+                    spanKindMap.set(inp, hits[0].kind);
+                    spanModeMap.set(inp, targetMode);
                     count++;
                 }
                 continue;
             }
-            if (inp.getAttribute(MASK_ATTR) !== hits[0].kind)
-                inp.setAttribute(MASK_ATTR, hits[0].kind);
+            spanKindMap.set(inp, hits[0].kind);
+            spanModeMap.set(inp, targetMode);
+            if (!inp.classList.contains(CLS_MASK) || !inp.classList.contains(modeCls)) {
+                withInternalMutation(() => {
+                    inp.classList.remove(...ALL_MODE_CLASSES);
+                    inp.classList.add(CLS_MASK, modeCls);
+                });
+            }
             continue;
         }
-        if (!isEligibleReadonlyInput(inp) || inp.matches?.(MASK_OR_REVEALED_SELECTOR))
+        if (inp.isContentEditable || isSkippedAncestor(anc))
+            continue;
+        if (!isEligibleReadonlyInput(inp) || isOwnedProtected(inp) || revealedMaskEls.has(inp))
             continue;
         if (!hits.length)
             continue;
-        const modeCls = currentMode === "solid" ? modeClasses.solid : modeClasses.blur;
-        inp.classList.add("leakveil-masked", modeCls);
-        inp.setAttribute(MASK_ATTR, hits[0].kind);
-        if (!inp.hasAttribute("title"))
-            inp.setAttribute("title", MASK_TITLE);
+        const targetMode = currentMode === "solid" ? "solid" : "blur";
+        const modeCls = modeClasses[targetMode];
+        withInternalMutation(() => {
+            inp.classList.add(CLS_MASK, modeCls);
+        });
+        ownedReadonlyInputs.add(inp);
+        spanKindMap.set(inp, hits[0].kind);
+        spanModeMap.set(inp, targetMode);
         count++;
     }
     return count;
@@ -1549,6 +1867,7 @@ const pending = new Set();
 let readonlyScanNeeded = false;
 let clickBlurPending = false;
 let scanScheduled = false;
+let scanTimer = null;
 function nowMs() {
     return typeof performance !== "undefined" && typeof performance.now === "function"
         ? performance.now()
@@ -1579,17 +1898,32 @@ function invalidateMutatedMask(maskEl) {
                 stripAutoMaskFromElement(m, true);
         }
     }
+    const ownedCanvas = expectedMaskCanvas.get(maskEl);
+    if (ownedCanvas && ownedCanvas.parentNode === maskEl) {
+        withInternalMutation(() => {
+            ownedCanvas.remove();
+        });
+    }
+    ownedMaskSpans.delete(maskEl);
     originalMaskText.delete(maskEl);
+    expectedMaskText.delete(maskEl);
+    expectedMaskCanvas.delete(maskEl);
+    spanKindMap.delete(maskEl);
+    spanModeMap.delete(maskEl);
     maskGroups.delete(maskEl);
-    revealedMeta.delete(maskEl);
-    const hadManual = maskEl.classList.contains("leakveil-manual-blur");
-    const hadClick = maskEl.classList.contains("leakveil-clickblurred");
+    clearProtectedStyleProps(maskEl, true);
+    const hadManual = ownedManualBlurEls.has(maskEl);
+    const hadClick = ownedClickBlurEls.has(maskEl);
     if (hadManual || hadClick) {
-        maskEl.removeAttribute(MASK_ATTR);
-        maskEl.removeAttribute(REVEALED_ATTR);
-        maskEl.classList.remove("leakveil-masked", ...ALL_MODE_CLASSES);
+        withInternalMutation(() => {
+            maskEl.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES);
+        });
+        revealedMeta.delete(maskEl);
+        revealedMaskEls.delete(maskEl);
         return;
     }
+    revealedMeta.delete(maskEl);
+    revealedMaskEls.delete(maskEl);
     const parent = maskEl.parentNode;
     if (!parent)
         return;
@@ -1597,31 +1931,165 @@ function invalidateMutatedMask(maskEl) {
         replaceWithMergedText(maskEl, maskEl.textContent || "");
     }
     else {
-        while (maskEl.firstChild)
-            parent.insertBefore(maskEl.firstChild, maskEl);
-        parent.removeChild(maskEl);
+        withInternalMutation(() => {
+            while (maskEl.firstChild)
+                parent.insertBefore(maskEl.firstChild, maskEl);
+            parent.removeChild(maskEl);
+        });
     }
 }
+function isMaskContentIntact(maskEl) {
+    if (revealedMaskEls.has(maskEl)) {
+        const orig = originalMaskText.get(maskEl);
+        return orig !== undefined && maskEl.childElementCount === 0 && maskEl.textContent === orig;
+    }
+    const mode = spanModeMap.get(maskEl);
+    if (mode === "pixelate") {
+        const c = expectedMaskCanvas.get(maskEl);
+        return Boolean(c && maskEl.childNodes.length === 1 && maskEl.firstChild === c);
+    }
+    const exp = expectedMaskText.get(maskEl);
+    return exp !== undefined && maskEl.childElementCount === 0 && maskEl.textContent === exp;
+}
 function handleExternalMaskMutation(maskEl) {
-    if (!maskEl || !maskEl.isConnected)
+    if (internalMutationDepth > 0 || !maskEl || !maskEl.isConnected)
         return;
-    if (upperTag(maskEl) === "INPUT" || upperTag(maskEl) === "TEXTAREA")
+    if (!ownedMaskSpans.has(maskEl))
         return;
-    if (maskEl.classList.contains(modeClasses.pixelate) || maskEl.classList.contains(modeClasses.fake))
-        return;
-    if (!maskEl.hasAttribute(MASK_ATTR))
-        return;
-    const storedOrig = originalMaskText.get(maskEl);
-    if (storedOrig === undefined || maskEl.textContent === storedOrig)
+    if (isMaskContentIntact(maskEl))
         return;
     const rescanTarget = maskEl.parentElement || (maskEl.getRootNode?.()?.nodeType === 11 ? maskEl.getRootNode() : null);
     invalidateMutatedMask(maskEl);
     if (rescanTarget)
         pending.add(rescanTarget);
 }
+function reassertOwnedElement(el, attrName) {
+    if (!el || !el.isConnected || revealedMaskEls.has(el))
+        return false;
+    let mutated = false;
+    if (ownedMaskSpans.has(el)) {
+        const mode = spanModeMap.get(el) || "solid";
+        const modeCls = modeClasses[mode] || modeClasses.solid;
+        if (!el.classList.contains(CLS_MASK) || !el.classList.contains(modeCls)) {
+            withInternalMutation(() => {
+                el.classList.remove(...ALL_MODE_CLASSES);
+                el.classList.add(CLS_MASK, modeCls);
+            });
+            mutated = true;
+        }
+        if (attrName === "style") {
+            if (mode === "solid") {
+                for (const [p, v] of [
+                    ["background", "#1a1a1a"],
+                    ["color", "transparent"],
+                    ["-webkit-text-fill-color", "transparent"],
+                    ["text-shadow", "none"],
+                    ["user-select", "none"],
+                    ["forced-color-adjust", "none"],
+                ]) {
+                    if (setProtectedStyleProp(el, p, v, false))
+                        mutated = true;
+                }
+            }
+            else if (mode === "blur") {
+                for (const [p, v] of [
+                    ["filter", "blur(5px)"],
+                    ["-webkit-filter", "blur(5px)"],
+                    ["user-select", "none"],
+                ]) {
+                    if (setProtectedStyleProp(el, p, v, false))
+                        mutated = true;
+                }
+            }
+        }
+    }
+    if (ownedReadonlyInputs.has(el)) {
+        const mode = spanModeMap.get(el) === "solid" ? "solid" : "blur";
+        const modeCls = modeClasses[mode];
+        if (!el.classList.contains(CLS_MASK) || !el.classList.contains(modeCls)) {
+            withInternalMutation(() => {
+                el.classList.remove(...ALL_MODE_CLASSES);
+                el.classList.add(CLS_MASK, modeCls);
+            });
+            mutated = true;
+        }
+        if (attrName === "style" && el.style) {
+            if (mode === "solid") {
+                const props = [
+                    ["background", "#1a1a1a"],
+                    ["color", "transparent"],
+                    ["-webkit-text-fill-color", "transparent"],
+                    ["text-shadow", "none"],
+                    ["user-select", "none"],
+                    ["forced-color-adjust", "none"],
+                ];
+                const tampered = inlineHardenedEls.has(el) ||
+                    props.some(([p, v]) => el.style.getPropertyValue(p) && el.style.getPropertyValue(p) !== v);
+                if (tampered) {
+                    for (const [p, v] of props) {
+                        if (setProtectedStyleProp(el, p, v, true))
+                            mutated = true;
+                    }
+                }
+            }
+            else {
+                const f = el.style.getPropertyValue("filter");
+                const wf = el.style.getPropertyValue("-webkit-filter");
+                if (inlineHardenedEls.has(el) || (f && f !== "blur(5px)") || (wf && wf !== "blur(5px)")) {
+                    if (setProtectedStyleProp(el, "filter", "blur(5px)", true))
+                        mutated = true;
+                    if (setProtectedStyleProp(el, "-webkit-filter", "blur(5px)", true))
+                        mutated = true;
+                }
+            }
+        }
+    }
+    if (ownedClickBlurEls.has(el)) {
+        if (!el.classList.contains(CLS_CLICKBLUR)) {
+            withInternalMutation(() => {
+                el.classList.add(CLS_CLICKBLUR);
+            });
+            mutated = true;
+        }
+        if (attrName === "style" && el.style) {
+            const f = el.style.getPropertyValue("filter");
+            const wf = el.style.getPropertyValue("-webkit-filter");
+            if (inlineHardenedEls.has(el) || (f && f !== "blur(8px)") || (wf && wf !== "blur(8px)")) {
+                if (setProtectedStyleProp(el, "filter", "blur(8px)", true))
+                    mutated = true;
+                if (setProtectedStyleProp(el, "-webkit-filter", "blur(8px)", true))
+                    mutated = true;
+            }
+        }
+    }
+    if (ownedManualBlurEls.has(el)) {
+        if (!el.classList.contains(CLS_MANUALBLUR)) {
+            withInternalMutation(() => {
+                el.classList.add(CLS_MANUALBLUR);
+            });
+            mutated = true;
+        }
+        if (attrName === "style" && el.style) {
+            const f = el.style.getPropertyValue("filter");
+            const wf = el.style.getPropertyValue("-webkit-filter");
+            if (inlineHardenedEls.has(el) || (f && f !== "blur(10px)") || (wf && wf !== "blur(10px)")) {
+                if (setProtectedStyleProp(el, "filter", "blur(10px)", true))
+                    mutated = true;
+                if (setProtectedStyleProp(el, "-webkit-filter", "blur(10px)", true))
+                    mutated = true;
+            }
+        }
+    }
+    return mutated;
+}
 function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = true } = {}) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     const start = nowMs();
     pruneDisconnectedShadowRoots();
+    pruneDisconnectedOwned();
     const scannedRoots = new Set();
     let processed = 0;
     let exhausted = false;
@@ -1686,180 +2154,219 @@ function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = tru
         scheduleScan(OVERFLOW_SCAN_DELAY_MS);
 }
 function scheduleScan(delay = OVERFLOW_SCAN_DELAY_MS) {
-    if (scanScheduled)
+    if (!isExtensionContextValid() || scanScheduled)
         return;
     scanScheduled = true;
-    setTimeout(() => {
+    scanTimer = setTimeout(() => {
+        scanTimer = null;
         scanScheduled = false;
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         drainPendingQueue(SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
     }, delay);
 }
 function attachObserver(root) {
-    if (observedRoots.has(root))
+    if (!isExtensionContextValid() || observedRoots.has(root))
         return;
     const mo = new MutationObserver((muts) => {
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
+        if (typeof document === "undefined" || !document || !document.documentElement) {
+            try {
+                mo.disconnect();
+            }
+            catch {
+                /* ignore */
+            }
+            observedRoots.delete(root);
+            return;
+        }
         const shouldApplyClickBlur = !sitePaused && rememberedSelectors.length > 0;
         let sawClickBlurMutation = false;
+        let sawElementRemoval = false;
         let sawRemovedMaskOrHost = false;
         let sawModalChange = false;
-        if (autoEnabled || shouldApplyClickBlur || panicOn) {
-            const ownShadowStyle = root instanceof ShadowRoot ? shadowStyleEls.get(root) : null;
-            for (const m of muts) {
-                if (m.type === "childList") {
-                    m.removedNodes.forEach((n) => {
-                        if (n === panicOverlayEl || n === leakveilStyleEl || n === ownShadowStyle)
-                            return;
-                        if (n.nodeType === 1) {
-                            if (n.matches?.(MASK_OR_REVEALED_SELECTOR) ||
-                                n.querySelector?.(MASK_OR_REVEALED_SELECTOR) ||
-                                n.shadowRoot) {
-                                sawRemovedMaskOrHost = true;
-                            }
-                            if (upperTag(n) === "DIALOG")
-                                sawModalChange = true;
-                        }
-                        if (autoEnabled)
-                            readonlyScanNeeded = true;
-                    });
-                    m.addedNodes.forEach((n) => {
-                        if (n === leakveilStyleEl || n === panicOverlayEl || n === ownShadowStyle)
-                            return; // our own repairs are not page content
-                        if (n.nodeType === Node.ELEMENT_NODE) {
-                            const isOwnMask = n.hasAttribute?.(MASK_ATTR) ||
-                                (upperTag(n) === "CANVAS" && n.parentElement?.hasAttribute?.(MASK_ATTR));
-                            if (!isOwnMask)
-                                sawClickBlurMutation = true;
-                            if (upperTag(n) === "DIALOG" || n.querySelector?.("dialog"))
-                                sawModalChange = true;
-                        }
-                        else if (n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-                            sawClickBlurMutation = true;
-                        }
-                        if (!autoEnabled)
-                            return;
-                        if (n.nodeType === Node.TEXT_NODE) {
-                            const pn = n.parentNode;
-                            if (pn && pn.nodeType === 11) {
-                                if (pn.host && !isSkippedAncestor(pn.host) && !pn.host.closest?.(MASK_OR_REVEALED_SELECTOR))
-                                    pending.add(pn);
+        let sawPanicTamper = false;
+        let repaired = false;
+        try {
+            if (autoEnabled || shouldApplyClickBlur || panicOn) {
+                const ownShadowStyle = root instanceof ShadowRoot ? shadowStyleEls.get(root) : null;
+                for (const m of muts) {
+                    if (m.type === "childList") {
+                        m.removedNodes.forEach((n) => {
+                            if (n === panicOverlayEl || n === leakveilStyleEl || n === ownShadowStyle)
                                 return;
+                            if (n.nodeType === 1) {
+                                sawElementRemoval = true;
+                                if (n.shadowRoot)
+                                    sawRemovedMaskOrHost = true;
+                                if (upperTag(n) === "DIALOG")
+                                    sawModalChange = true;
                             }
-                            // textContent replacement adds a bare Text node - queue its parent
-                            const p = n.parentElement;
-                            if (p && p !== panicOverlayEl) {
-                                const maskEl = p.closest?.(`[${MASK_ATTR}], [${REVEALED_ATTR}]`);
-                                if (maskEl) {
-                                    handleExternalMaskMutation(maskEl);
-                                }
-                                else if (upperTag(p) === "TEXTAREA") {
-                                    if (isEligibleReadonlyInput(p) || p.hasAttribute(MASK_ATTR) || p.hasAttribute(REVEALED_ATTR))
-                                        pending.add(p);
-                                }
-                                else {
-                                    pending.add(p);
-                                }
+                            if (autoEnabled)
+                                readonlyScanNeeded = true;
+                        });
+                        m.addedNodes.forEach((n) => {
+                            if (n === leakveilStyleEl || n === panicOverlayEl || n === ownShadowStyle)
+                                return; // our own repairs are not page content
+                            if (n.nodeType === Node.ELEMENT_NODE) {
+                                const isOwnMask = ownedMaskSpans.has(n) ||
+                                    (upperTag(n) === "CANVAS" && ownedMaskSpans.has(n.parentElement) && n === expectedMaskCanvas.get(n.parentElement));
+                                if (!isOwnMask)
+                                    sawClickBlurMutation = true;
+                                if (upperTag(n) === "DIALOG" || n.querySelector?.("dialog"))
+                                    sawModalChange = true;
                             }
-                            return;
-                        }
-                        if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-                            const el = n;
-                            if (el.nodeType === Node.ELEMENT_NODE) {
-                                const maskEl = el.closest?.(`[${MASK_ATTR}], [${REVEALED_ATTR}]`);
-                                if (maskEl) {
-                                    const isOwnCanvas = upperTag(el) === "CANVAS" && el.parentElement === maskEl;
-                                    if (!isOwnCanvas)
-                                        handleExternalMaskMutation(maskEl);
+                            else if (n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+                                sawClickBlurMutation = true;
+                            }
+                            if (!autoEnabled)
+                                return;
+                            if (n.nodeType === Node.TEXT_NODE) {
+                                const pn = n.parentNode;
+                                if (pn && pn.nodeType === 11) {
+                                    if (pn.host && !isSkippedAncestor(pn.host) && !closestOwnedComposed(pn.host, isOwnedProtected))
+                                        pending.add(pn);
                                     return;
                                 }
+                                // textContent replacement adds a bare Text node - queue its parent
+                                const p = n.parentElement;
+                                if (p && p !== panicOverlayEl) {
+                                    const maskEl = closestOwnedComposed(p, isOwnedAutoMask);
+                                    if (maskEl && ownedMaskSpans.has(maskEl)) {
+                                        handleExternalMaskMutation(maskEl);
+                                    }
+                                    else if (!maskEl && upperTag(p) === "TEXTAREA") {
+                                        if (isEligibleReadonlyInput(p) || ownedReadonlyInputs.has(p))
+                                            pending.add(p);
+                                    }
+                                    else if (!maskEl) {
+                                        pending.add(p);
+                                    }
+                                }
+                                return;
                             }
-                            pending.add(n);
+                            if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+                                const el = n;
+                                if (el.nodeType === Node.ELEMENT_NODE) {
+                                    const maskEl = closestOwnedComposed(el, isOwnedAutoMask);
+                                    if (maskEl && ownedMaskSpans.has(maskEl)) {
+                                        const isOwnCanvas = upperTag(el) === "CANVAS" && el.parentElement === maskEl && el === expectedMaskCanvas.get(maskEl);
+                                        if (!isOwnCanvas)
+                                            handleExternalMaskMutation(maskEl);
+                                        return;
+                                    }
+                                }
+                                pending.add(n);
+                            }
+                        });
+                        if (autoEnabled && m.target && m.target.nodeType === Node.ELEMENT_NODE) {
+                            const mt = m.target;
+                            if (upperTag(mt) === "TEXTAREA" &&
+                                (isEligibleReadonlyInput(mt) || ownedReadonlyInputs.has(mt))) {
+                                pending.add(mt);
+                            }
+                            const maskEl = closestOwnedComposed(mt, isOwnedAutoMask);
+                            if (maskEl && ownedMaskSpans.has(maskEl))
+                                handleExternalMaskMutation(maskEl);
                         }
-                    });
-                    if (autoEnabled && m.target && m.target.nodeType === Node.ELEMENT_NODE) {
-                        const mt = m.target;
-                        if (upperTag(mt) === "TEXTAREA" &&
-                            (isEligibleReadonlyInput(mt) || mt.hasAttribute(MASK_ATTR) || mt.hasAttribute(REVEALED_ATTR))) {
-                            pending.add(mt);
-                        }
-                        const maskEl = mt.closest?.(`[${MASK_ATTR}], [${REVEALED_ATTR}]`);
-                        if (maskEl)
-                            handleExternalMaskMutation(maskEl);
                     }
-                }
-                else if (m.type === "characterData" && autoEnabled) {
-                    const t = m.target;
-                    const pn = t.parentNode;
-                    if (pn && pn.nodeType === 11) {
-                        if (pn.host && !isSkippedAncestor(pn.host) && !pn.host.closest?.(MASK_OR_REVEALED_SELECTOR))
-                            pending.add(pn);
-                    }
-                    else if (t.parentElement) {
-                        const p = t.parentElement;
-                        const maskEl = p.closest?.(`[${MASK_ATTR}], [${REVEALED_ATTR}]`);
-                        if (maskEl) {
-                            handleExternalMaskMutation(maskEl);
+                    else if (m.type === "characterData" && autoEnabled) {
+                        const t = m.target;
+                        const pn = t.parentNode;
+                        if (pn && pn.nodeType === 11) {
+                            if (pn.host && !isSkippedAncestor(pn.host) && !closestOwnedComposed(pn.host, isOwnedProtected))
+                                pending.add(pn);
                         }
-                        else if (upperTag(p) === "TEXTAREA") {
-                            if (isEligibleReadonlyInput(p) || p.hasAttribute(MASK_ATTR) || p.hasAttribute(REVEALED_ATTR))
+                        else if (t.parentElement) {
+                            const p = t.parentElement;
+                            const maskEl = closestOwnedComposed(p, isOwnedAutoMask);
+                            if (maskEl && ownedMaskSpans.has(maskEl)) {
+                                handleExternalMaskMutation(maskEl);
+                            }
+                            else if (!maskEl && upperTag(p) === "TEXTAREA") {
+                                if (isEligibleReadonlyInput(p) || ownedReadonlyInputs.has(p))
+                                    pending.add(p);
+                            }
+                            else if (!maskEl) {
                                 pending.add(p);
-                        }
-                        else {
-                            pending.add(p);
-                        }
-                    }
-                }
-                else if (m.type === "attributes") {
-                    if (m.attributeName === "open") {
-                        sawModalChange = true;
-                    }
-                    else if (m.attributeName === "contenteditable") {
-                        const el = m.target;
-                        if (el && el.nodeType === 1) {
-                            if (el.isContentEditable) {
-                                restoreMasksIn(el, { keepRevealed: false });
-                                if (el.hasAttribute(MASK_ATTR))
-                                    stripAutoMaskFromElement(el, false);
-                                takeObserverRecords();
-                                reportBadge();
                             }
-                            else if (autoEnabled) {
+                        }
+                    }
+                    else if (m.type === "attributes") {
+                        const el = m.target;
+                        if (m.attributeName === "open") {
+                            sawModalChange = true;
+                        }
+                        else if (m.attributeName === "class" || m.attributeName === "style") {
+                            if (el && el.nodeType === 1) {
+                                if (el === panicOverlayEl) {
+                                    if (panicOn)
+                                        sawPanicTamper = true;
+                                }
+                                else if (isOwnedProtected(el)) {
+                                    if (reassertOwnedElement(el, m.attributeName))
+                                        repaired = true;
+                                }
+                            }
+                        }
+                        else if (m.attributeName === "contenteditable") {
+                            // Do NOT destroy existing masks when contenteditable is toggled;
+                            // only scan newly non-editable elements.
+                            if (el && el.nodeType === 1 && !el.isContentEditable && autoEnabled) {
+                                pending.add(el);
+                            }
+                        }
+                        else if (autoEnabled &&
+                            (m.attributeName === "readonly" || m.attributeName === "value" ||
+                                m.attributeName === "type" || m.attributeName === "disabled")) {
+                            if (el && el.nodeType === 1 &&
+                                (upperTag(el) === "INPUT" || upperTag(el) === "TEXTAREA") &&
+                                (isEligibleReadonlyInput(el) || ownedReadonlyInputs.has(el))) {
                                 pending.add(el);
                             }
                         }
                     }
-                    else if (autoEnabled &&
-                        (m.attributeName === "readonly" || m.attributeName === "value" ||
-                            m.attributeName === "type" || m.attributeName === "disabled")) {
-                        const el = m.target;
-                        if (el && el.nodeType === 1 &&
-                            (upperTag(el) === "INPUT" || upperTag(el) === "TEXTAREA") &&
-                            (isEligibleReadonlyInput(el) || el.hasAttribute(MASK_ATTR) || el.hasAttribute(REVEALED_ATTR))) {
-                            pending.add(el);
-                        }
-                    }
                 }
             }
+            if (root instanceof ShadowRoot) {
+                const srStyle = shadowStyleEls.get(root);
+                if (!srStyle || !srStyle.isConnected || srStyle.disabled || srStyle.textContent !== LEAKVEIL_STYLE_CSS) {
+                    injectStyles(root); // shadow stylesheet removed/disabled: put it back immediately
+                    repaired = true;
+                }
+            }
+            else {
+                if (!leakveilStyleEl || !leakveilStyleEl.isConnected || leakveilStyleEl.disabled || leakveilStyleEl.textContent !== LEAKVEIL_STYLE_CSS) {
+                    injectStyles(); // page removed/disabled our stylesheet: put it back immediately
+                    repaired = true;
+                }
+            }
+            if (panicOn && (sawModalChange || sawPanicTamper || !panicOverlayEl || !panicOverlayEl.isConnected)) {
+                if (sawModalChange)
+                    refreshOpenModalDialogs();
+                if (syncPanicOverlay()) // keep panic cover mounted, in top layer, inside topmost modal, and restyled
+                    repaired = true;
+            }
+            if (sawElementRemoval) {
+                if (pruneDisconnectedOwned() || pruneDisconnectedShadowRoots() || sawRemovedMaskOrHost)
+                    reportBadge();
+            }
+            else if (sawRemovedMaskOrHost) {
+                pruneDisconnectedShadowRoots();
+                reportBadge();
+            }
+            if (shouldApplyClickBlur && sawClickBlurMutation)
+                clickBlurPending = true;
         }
-        if (root instanceof ShadowRoot) {
-            const srStyle = shadowStyleEls.get(root);
-            if (!srStyle || !srStyle.isConnected || srStyle.disabled || srStyle.textContent !== LEAKVEIL_STYLE_CSS)
-                injectStyles(root); // shadow stylesheet removed/disabled: put it back immediately
+        finally {
+            if (repaired)
+                takeObserverRecords();
         }
-        else {
-            if (!leakveilStyleEl || !leakveilStyleEl.isConnected || leakveilStyleEl.disabled || leakveilStyleEl.textContent !== LEAKVEIL_STYLE_CSS)
-                injectStyles(); // page removed/disabled our stylesheet: put it back immediately
-        }
-        if (panicOn) {
-            if (sawModalChange)
-                refreshOpenModalDialogs();
-            syncPanicOverlay(); // keep panic cover mounted, in top layer, and inside topmost modal
-        }
-        if (sawRemovedMaskOrHost) {
-            pruneDisconnectedShadowRoots();
-            reportBadge();
-        }
-        if (shouldApplyClickBlur && sawClickBlurMutation)
-            clickBlurPending = true;
         if ((autoEnabled && (pending.size || readonlyScanNeeded)) || clickBlurPending)
             drainPendingQueue(SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
     });
@@ -1868,7 +2375,7 @@ function attachObserver(root) {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["open", "readonly", "value", "type", "disabled", "contenteditable"],
+        attributeFilter: ["open", "readonly", "value", "type", "disabled", "contenteditable", "class", "style"],
     };
     mo.observe(root, obsOpts);
     if (root instanceof ShadowRoot)
@@ -1948,14 +2455,19 @@ function cssPath(el) {
     return sel;
 }
 function setHover(el) {
-    if (hovered && hovered !== el)
-        hovered.classList.remove("leakveil-pick-highlight");
+    if (hovered && hovered !== el) {
+        withInternalMutation(() => {
+            hovered.classList.remove(CLS_PICK_HIGHLIGHT);
+        });
+    }
     hovered = el;
     if (hovered) {
         const rootNode = hovered.getRootNode?.();
         if (rootNode instanceof ShadowRoot)
             injectStyles(rootNode);
-        hovered.classList.add("leakveil-pick-highlight");
+        withInternalMutation(() => {
+            hovered.classList.add(CLS_PICK_HIGHLIGHT);
+        });
     }
 }
 function parseClickblurForOrigin(rawClickblur, origin) {
@@ -1968,8 +2480,11 @@ function parseClickblurForOrigin(rawClickblur, origin) {
         ? list.filter((s) => typeof s === "string" && s.trim().length > 0 && s.length <= MAX_SELECTOR_LEN)
         : [];
 }
+function isNoReceiverError(err) {
+    return /receiving end does not exist|could not establish connection|no receiver/i.test(String(err?.message || err || ""));
+}
 async function rememberSelector(sel) {
-    if (typeof sel !== "string")
+    if (!isExtensionContextValid() || typeof sel !== "string")
         return false;
     const trimmed = sel.trim();
     if (!trimmed || trimmed.length > MAX_SELECTOR_LEN)
@@ -1993,19 +2508,48 @@ async function rememberSelector(sel) {
         }
     };
     let res;
-    try {
-        res = await chrome.runtime.sendMessage({
-            type: "leakveil:rememberClickblur",
-            origin,
-            selector: trimmed,
-        });
+    let noReceiver = false;
+    if (typeof chrome?.runtime?.sendMessage !== "function") {
+        noReceiver = true;
     }
-    catch {
-        res = undefined;
+    else {
+        try {
+            res = await chrome.runtime.sendMessage({
+                type: "leakveil:rememberClickblur",
+                origin,
+                selector: trimmed,
+            });
+        }
+        catch (err) {
+            if (isContextInvalidatedError(err) || !isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                rollback();
+                return false;
+            }
+            if (isNoReceiverError(err)) {
+                noReceiver = true;
+            }
+            else {
+                rollback();
+                return false;
+            }
+        }
+    }
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        rollback();
+        return false;
     }
     if (res && res.ok === true)
         return true;
     if (res && res.ok === false) {
+        rollback();
+        return false;
+    }
+    const allowFallback = noReceiver ||
+        res === undefined ||
+        (res && typeof res === "object" && !hasOwn(res, "ok"));
+    if (!allowFallback) {
         rollback();
         return false;
     }
@@ -2023,22 +2567,31 @@ async function rememberSelector(sel) {
         }
         return true;
     }
-    catch {
+    catch (err) {
+        if (isContextInvalidatedError(err) || !isExtensionContextValid())
+            teardownInvalidatedContext();
+        rollback();
         return false;
     }
 }
 function applyRemembered() {
-    if (sitePaused || !rememberedSelectors.length)
+    if (!isExtensionContextValid() || sitePaused || !rememberedSelectors.length)
         return 0;
     let applied = 0;
     for (const sel of rememberedSelectors) {
         try {
             document.querySelectorAll(sel).forEach((el) => {
-                if (!el.classList.contains("leakveil-clickblurred") &&
-                    el.getAttribute(REVEALED_ATTR) !== "1") {
-                    el.classList.add("leakveil-clickblurred");
-                    if (!el.hasAttribute("title"))
-                        el.setAttribute("title", MASK_TITLE);
+                if (!ownedClickBlurEls.has(el) && !revealedMaskEls.has(el)) {
+                    ownedClickBlurEls.add(el);
+                    withInternalMutation(() => {
+                        el.classList.add(CLS_CLICKBLUR);
+                    });
+                    applied++;
+                }
+                else if (ownedClickBlurEls.has(el) && !revealedMaskEls.has(el) && !el.classList.contains(CLS_CLICKBLUR)) {
+                    withInternalMutation(() => {
+                        el.classList.add(CLS_CLICKBLUR);
+                    });
                     applied++;
                 }
             });
@@ -2050,14 +2603,22 @@ function applyRemembered() {
     return applied;
 }
 function clearClickBlurredIn(root) {
-    root.querySelectorAll(".leakveil-clickblurred").forEach((el) => {
-        el.classList.remove("leakveil-clickblurred");
-        if (el.getAttribute("title") === MASK_TITLE &&
-            !el.hasAttribute(MASK_ATTR) &&
-            !el.classList.contains("leakveil-manual-blur")) {
-            el.removeAttribute("title");
+    for (const el of Array.from(ownedClickBlurEls)) {
+        if (!isElementInRoot(el, root))
+            continue;
+        ownedClickBlurEls.delete(el);
+        withInternalMutation(() => {
+            el.classList.remove(CLS_CLICKBLUR);
+        });
+        if (!ownedManualBlurEls.has(el) && !isOwnedAutoMask(el)) {
+            clearProtectedStyleProps(el, true);
         }
-    });
+        const meta = revealedMeta.get(el);
+        if (meta) {
+            meta.hadClick = false;
+            meta.click = false;
+        }
+    }
 }
 function resolvePickTarget(e) {
     const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
@@ -2081,7 +2642,7 @@ function resolvePickTarget(e) {
     const svg = el.closest?.("svg");
     if (svg)
         el = svg;
-    while (el && el.nodeType === 1 && el.hasAttribute?.(MASK_ATTR)) {
+    while (el && el.nodeType === 1 && isOwnedAutoMask(el)) {
         el = el.parentElement;
     }
     if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body)
@@ -2098,7 +2659,7 @@ function onPickSuppress(e) {
     e.stopPropagation();
 }
 function enablePickMode() {
-    if (pickMode)
+    if (!isExtensionContextValid() || pickMode)
         return;
     pickMode = true;
     document.addEventListener("mousemove", onPickMove, true);
@@ -2119,6 +2680,10 @@ function disablePickMode() {
     document.removeEventListener("keydown", onPickEsc, true);
 }
 function onPickMove(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!e.isTrusted)
         return;
     const t = resolvePickTarget(e);
@@ -2128,7 +2693,25 @@ function onPickMove(e) {
     }
     setHover(t);
 }
+function safeRuntimeNotify(msg) {
+    if (!isExtensionContextValid() || typeof chrome?.runtime?.sendMessage !== "function")
+        return;
+    try {
+        Promise.resolve(chrome.runtime.sendMessage(msg)).catch((err) => {
+            if (isContextInvalidatedError(err) || !isExtensionContextValid())
+                teardownInvalidatedContext();
+        });
+    }
+    catch (err) {
+        if (isContextInvalidatedError(err) || !isExtensionContextValid())
+            teardownInvalidatedContext();
+    }
+}
 function onPickClick(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!e.isTrusted)
         return;
     const t = resolvePickTarget(e);
@@ -2138,7 +2721,7 @@ function onPickClick(e) {
     e.stopPropagation();
     if (!t || sitePaused) {
         disablePickMode();
-        Promise.resolve(chrome.runtime.sendMessage({ type: "leakveil:pickCancel" })).catch(() => { });
+        safeRuntimeNotify({ type: "leakveil:pickCancel" });
         return;
     }
     const rootNode = t.getRootNode?.();
@@ -2146,26 +2729,32 @@ function onPickClick(e) {
         injectStyles(rootNode);
         attachObserver(rootNode);
     }
-    t.classList.add("leakveil-clickblurred");
-    t.removeAttribute(REVEALED_ATTR);
-    if (!t.hasAttribute("title"))
-        t.setAttribute("title", MASK_TITLE);
+    revealedMaskEls.delete(t);
+    ownedClickBlurEls.add(t);
+    withInternalMutation(() => {
+        t.classList.add(CLS_CLICKBLUR);
+    });
     const sel = cssPath(t);
     if (sel)
         void rememberSelector(sel);
     setHover(null);
     disablePickMode();
+    takeObserverRecords();
     reportBadge(true);
-    Promise.resolve(chrome.runtime.sendMessage({ type: "leakveil:pickDone" })).catch(() => { });
+    safeRuntimeNotify({ type: "leakveil:pickDone" });
 }
 function onPickEsc(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!e.isTrusted)
         return;
     if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         disablePickMode();
-        Promise.resolve(chrome.runtime.sendMessage({ type: "leakveil:pickCancel" })).catch(() => { });
+        safeRuntimeNotify({ type: "leakveil:pickCancel" });
     }
 }
 // --------------------------------------- selective Alt+Click & context menu ----
@@ -2174,13 +2763,13 @@ function setAutoElementRevealed(el, reveal) {
     const members = maskGroups.get(el) || [el];
     const connectedMembers = members.filter((m) => m.isConnected);
     const firstConnected = connectedMembers[0];
-    const activeMode = Object.prototype.hasOwnProperty.call(modeClasses, currentMode) ? currentMode : "blur";
+    const activeMode = hasOwn(modeClasses, currentMode) ? currentMode : "solid";
     let groupFakeText;
     if (!reveal && activeMode === "fake" && members.length > 1 && firstConnected) {
         const firstMeta = revealedMeta.get(firstConnected);
         if (firstMeta?.modeClass !== modeClasses.fake || firstMeta.fakeText === undefined) {
             const fullOrig = members.map((m) => originalMaskText.get(m) ?? "").join("");
-            const kind = firstConnected.getAttribute(MASK_ATTR) || members[0].getAttribute(MASK_ATTR) || "custom";
+            const kind = spanKindMap.get(firstConnected) || spanKindMap.get(members[0]) || "custom";
             groupFakeText = fakeValue(kind, fullOrig);
         }
     }
@@ -2191,101 +2780,159 @@ function setAutoElementRevealed(el, reveal) {
         const mTag = upperTag(m);
         if (mTag === "INPUT" || mTag === "TEXTAREA") {
             if (reveal) {
-                const modeCls = ALL_MODE_CLASSES.find((c) => m.classList.contains(c)) || modeClasses.blur;
-                const hadManual = m.classList.contains("leakveil-manual-blur");
-                const hadClick = m.classList.contains("leakveil-clickblurred");
+                const modeCls = ALL_MODE_CLASSES.find((c) => m.classList.contains(c)) || modeClasses.solid;
+                const hadManual = ownedManualBlurEls.has(m);
+                const hadClick = ownedClickBlurEls.has(m);
                 revealedMeta.set(m, { modeClass: modeCls, hadManual, hadClick, revealedValue: m.value || "" });
-                m.classList.remove("leakveil-masked", ...ALL_MODE_CLASSES, "leakveil-manual-blur", "leakveil-clickblurred");
-                m.setAttribute(REVEALED_ATTR, "1");
+                revealedMaskEls.add(m);
+                clearProtectedStyleProps(m, true);
+                withInternalMutation(() => {
+                    m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
+                });
             }
             else {
                 const meta = revealedMeta.get(m);
-                const inputModeCls = activeMode === "solid" ? modeClasses.solid : modeClasses.blur;
-                m.removeAttribute(REVEALED_ATTR);
-                m.classList.remove(...ALL_MODE_CLASSES);
-                m.classList.add("leakveil-masked", inputModeCls);
-                if (meta?.hadManual)
-                    m.classList.add("leakveil-manual-blur");
-                if (meta?.hadClick)
-                    m.classList.add("leakveil-clickblurred");
+                const inputMode = activeMode === "solid" ? "solid" : "blur";
+                const inputModeCls = modeClasses[inputMode];
+                revealedMaskEls.delete(m);
+                spanModeMap.set(m, inputMode);
+                withInternalMutation(() => {
+                    m.classList.remove(...ALL_MODE_CLASSES);
+                    m.classList.add(CLS_MASK, inputModeCls);
+                    if (meta?.hadManual) {
+                        m.classList.add(CLS_MANUALBLUR);
+                        ownedManualBlurEls.add(m);
+                    }
+                    if (meta?.hadClick) {
+                        m.classList.add(CLS_CLICKBLUR);
+                        ownedClickBlurEls.add(m);
+                    }
+                });
             }
             continue;
         }
         const orig = originalMaskText.get(m);
         if (reveal) {
-            const modeCls = ALL_MODE_CLASSES.find((c) => m.classList.contains(c)) || modeClasses.blur;
-            const fakeText = modeCls === modeClasses.fake ? m.textContent : undefined;
-            const hadManual = m.classList.contains("leakveil-manual-blur");
-            const hadClick = m.classList.contains("leakveil-clickblurred");
+            const prevMode = spanModeMap.get(m) || "solid";
+            const modeCls = modeClasses[prevMode] || modeClasses.solid;
+            const fakeText = prevMode === "fake" ? m.textContent : undefined;
+            const hadManual = ownedManualBlurEls.has(m);
+            const hadClick = ownedClickBlurEls.has(m);
             revealedMeta.set(m, { modeClass: modeCls, fakeText, hadManual, hadClick });
-            m.classList.remove("leakveil-masked", ...ALL_MODE_CLASSES, "leakveil-manual-blur", "leakveil-clickblurred");
-            m.setAttribute(REVEALED_ATTR, "1");
-            if (orig !== undefined && (modeCls === modeClasses.fake || modeCls === modeClasses.pixelate)) {
-                m.textContent = orig;
-            }
+            revealedMaskEls.add(m);
+            clearProtectedStyleProps(m, false);
+            withInternalMutation(() => {
+                m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
+                if (orig !== undefined)
+                    m.textContent = orig;
+            });
         }
         else {
             const meta = revealedMeta.get(m);
             const modeCls = modeClasses[activeMode];
-            m.removeAttribute(REVEALED_ATTR);
-            m.classList.remove(...ALL_MODE_CLASSES);
-            m.classList.add("leakveil-masked", modeCls);
-            if (meta?.hadManual)
-                m.classList.add("leakveil-manual-blur");
-            if (meta?.hadClick)
-                m.classList.add("leakveil-clickblurred");
+            revealedMaskEls.delete(m);
+            clearProtectedStyleProps(m, false);
+            withInternalMutation(() => {
+                m.classList.remove(...ALL_MODE_CLASSES);
+                m.classList.add(CLS_MASK, modeCls);
+                if (meta?.hadManual) {
+                    m.classList.add(CLS_MANUALBLUR);
+                    ownedManualBlurEls.add(m);
+                }
+                if (meta?.hadClick) {
+                    m.classList.add(CLS_CLICKBLUR);
+                    ownedClickBlurEls.add(m);
+                }
+            });
             if (activeMode === "fake") {
-                if (meta?.modeClass === modeClasses.fake && meta.fakeText !== undefined) {
-                    m.textContent = meta.fakeText;
-                }
-                else if (groupFakeText !== undefined) {
-                    m.textContent = m === firstConnected ? groupFakeText : "";
-                }
-                else if (orig !== undefined) {
-                    m.textContent = fakeValue(m.getAttribute(MASK_ATTR) || "custom", orig);
-                }
+                const nextFake = (meta?.modeClass === modeClasses.fake && meta.fakeText !== undefined)
+                    ? meta.fakeText
+                    : (groupFakeText !== undefined
+                        ? (m === firstConnected ? groupFakeText : "")
+                        : (orig !== undefined ? fakeValue(spanKindMap.get(m) || "custom", orig) : ""));
+                withInternalMutation(() => {
+                    m.textContent = nextFake;
+                });
+                spanModeMap.set(m, "fake");
+                expectedMaskText.set(m, nextFake);
+                expectedMaskCanvas.delete(m);
             }
             else if (activeMode === "pixelate" && orig !== undefined) {
-                m.textContent = orig;
+                const placeholder = solidMaskText(orig);
+                withInternalMutation(() => {
+                    m.textContent = placeholder;
+                });
+                spanModeMap.set(m, "solid");
+                expectedMaskText.set(m, placeholder);
                 pixelateSpan(m, orig);
             }
+            else if (activeMode === "blur" && orig !== undefined) {
+                const redacted = blurMaskText(orig);
+                withInternalMutation(() => {
+                    m.textContent = redacted;
+                });
+                spanModeMap.set(m, "blur");
+                expectedMaskText.set(m, redacted);
+                expectedMaskCanvas.delete(m);
+            }
             else if (orig !== undefined) {
-                m.textContent = orig;
+                const redacted = solidMaskText(orig);
+                withInternalMutation(() => {
+                    m.textContent = redacted;
+                });
+                spanModeMap.set(m, "solid");
+                expectedMaskText.set(m, redacted);
+                expectedMaskCanvas.delete(m);
             }
         }
     }
+    takeObserverRecords();
 }
 function toggleElementReveal(target, forceReveal) {
     if (!target || target.nodeType !== 1)
         return false;
-    if (target.hasAttribute(MASK_ATTR)) {
-        const isRev = target.getAttribute(REVEALED_ATTR) === "1";
+    if (isOwnedAutoMask(target)) {
+        const isRev = revealedMaskEls.has(target);
         const next = forceReveal !== undefined ? forceReveal : !isRev;
         if (next !== isRev) {
             setAutoElementRevealed(target, next);
         }
-        else if (next && (target.classList.contains("leakveil-manual-blur") || target.classList.contains("leakveil-clickblurred"))) {
-            target.classList.remove("leakveil-manual-blur", "leakveil-clickblurred");
+        else if (next && (ownedManualBlurEls.has(target) || ownedClickBlurEls.has(target))) {
+            withInternalMutation(() => {
+                target.classList.remove(CLS_MANUALBLUR, CLS_CLICKBLUR);
+            });
+            takeObserverRecords();
         }
         return true;
     }
-    if (target.classList.contains("leakveil-manual-blur") || target.classList.contains("leakveil-clickblurred") || target.hasAttribute(REVEALED_ATTR)) {
-        const isManual = target.classList.contains("leakveil-manual-blur");
-        const isClick = target.classList.contains("leakveil-clickblurred");
-        const isRev = target.getAttribute(REVEALED_ATTR) === "1";
+    if (ownedManualBlurEls.has(target) || ownedClickBlurEls.has(target)) {
+        const isManual = ownedManualBlurEls.has(target);
+        const isClick = ownedClickBlurEls.has(target);
+        const isRev = revealedMaskEls.has(target);
         const next = forceReveal !== undefined ? forceReveal : !isRev;
-        if (next && (isManual || isClick)) {
+        if (next && !isRev && (isManual || isClick)) {
             revealedMeta.set(target, { manual: isManual, click: isClick });
-            target.classList.remove("leakveil-manual-blur", "leakveil-clickblurred");
-            target.setAttribute(REVEALED_ATTR, "1");
+            revealedMaskEls.add(target);
+            clearProtectedStyleProps(target, true);
+            withInternalMutation(() => {
+                target.classList.remove(CLS_MANUALBLUR, CLS_CLICKBLUR);
+            });
+            takeObserverRecords();
         }
         else if (!next && isRev) {
             const meta = revealedMeta.get(target);
-            target.removeAttribute(REVEALED_ATTR);
-            if (meta?.manual)
-                target.classList.add("leakveil-manual-blur");
-            if (meta?.click)
-                target.classList.add("leakveil-clickblurred");
+            revealedMaskEls.delete(target);
+            withInternalMutation(() => {
+                if (meta?.manual || ownedManualBlurEls.has(target)) {
+                    target.classList.add(CLS_MANUALBLUR);
+                    ownedManualBlurEls.add(target);
+                }
+                if (meta?.click || ownedClickBlurEls.has(target)) {
+                    target.classList.add(CLS_CLICKBLUR);
+                    ownedClickBlurEls.add(target);
+                }
+            });
+            takeObserverRecords();
         }
         return true;
     }
@@ -2296,14 +2943,17 @@ function findInteractiveTargetFromEvent(e) {
     for (const node of path) {
         if (!node || node.nodeType !== 1)
             continue;
-        const match = node.closest?.(MASK_OR_REVEALED_SELECTOR) ||
-            (node.matches?.(MASK_OR_REVEALED_SELECTOR) ? node : null);
+        const match = closestOwnedComposed(node, isOwnedProtected);
         if (match)
             return match;
     }
     return null;
 }
-document.addEventListener("click", (e) => {
+function onDocumentClick(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!e.isTrusted || pickMode || !e.altKey)
         return;
     const target = findInteractiveTargetFromEvent(e);
@@ -2313,8 +2963,12 @@ document.addEventListener("click", (e) => {
     e.stopPropagation();
     toggleElementReveal(target);
     reportBadge(true);
-}, true);
-document.addEventListener("contextmenu", (e) => {
+}
+function onDocumentContextMenu(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!e.isTrusted)
         return;
     const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
@@ -2334,24 +2988,29 @@ document.addEventListener("contextmenu", (e) => {
     if (el && el.closest?.("svg"))
         el = el.closest("svg");
     lastContextTarget = el;
-}, true);
-for (const evName of ["change", "focus", "blur"]) {
-    document.addEventListener(evName, (e) => {
-        if (!autoEnabled)
-            return;
-        const t = e.target;
-        if (t && t.nodeType === 1) {
-            const tag = upperTag(t);
-            if ((tag === "INPUT" || tag === "TEXTAREA") &&
-                (isEligibleReadonlyInput(t) || t.hasAttribute(MASK_ATTR) || t.hasAttribute(REVEALED_ATTR))) {
-                pending.add(t);
-                scheduleScan();
-            }
+}
+function onReadonlyInputEvent(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
+    if (!autoEnabled)
+        return;
+    const t = e.target;
+    if (t && t.nodeType === 1) {
+        if (isEligibleReadonlyInput(t) || ownedReadonlyInputs.has(t)) {
+            pending.add(t);
+            scheduleScan();
         }
-    }, true);
+    }
+}
+document.addEventListener("click", onDocumentClick, true);
+document.addEventListener("contextmenu", onDocumentContextMenu, true);
+for (const evName of ["change", "focus", "blur"]) {
+    document.addEventListener(evName, onReadonlyInputEvent, true);
 }
 function applyManualBlur(el) {
-    if (!el || !el.isConnected || el === document.documentElement || el === document.body)
+    if (!isExtensionContextValid() || !el || !el.isConnected || el === document.documentElement || el === document.body)
         return false;
     if (panicOverlayEl && (el === panicOverlayEl || panicOverlayEl.contains(el)))
         return false;
@@ -2360,81 +3019,121 @@ function applyManualBlur(el) {
         injectStyles(rootNode);
         attachObserver(rootNode);
     }
-    el.removeAttribute(REVEALED_ATTR);
-    el.classList.add("leakveil-manual-blur");
-    if (!el.hasAttribute("title"))
-        el.setAttribute("title", MASK_TITLE);
+    revealedMaskEls.delete(el);
+    ownedManualBlurEls.add(el);
+    withInternalMutation(() => {
+        el.classList.add(CLS_MANUALBLUR);
+    });
+    takeObserverRecords();
     return true;
 }
 function applyContextUnblur(el) {
     if (!el || !el.isConnected)
         return false;
     let acted = false;
-    let curManual = closestComposed(el, ".leakveil-manual-blur");
+    let curManual = closestOwnedComposed(el, (n) => ownedManualBlurEls.has(n));
     while (curManual) {
-        curManual.classList.remove("leakveil-manual-blur");
+        const nextManual = closestOwnedComposed(parentComposed(curManual), (n) => ownedManualBlurEls.has(n));
+        ownedManualBlurEls.delete(curManual);
+        withInternalMutation(() => {
+            curManual.classList.remove(CLS_MANUALBLUR);
+        });
         const meta = revealedMeta.get(curManual);
         if (meta)
             meta.hadManual = false;
-        if (!curManual.hasAttribute(MASK_ATTR) && !curManual.classList.contains("leakveil-clickblurred")) {
-            curManual.removeAttribute(REVEALED_ATTR);
-            if (curManual.getAttribute("title") === MASK_TITLE)
-                curManual.removeAttribute("title");
+        if (!isOwnedAutoMask(curManual) && !ownedClickBlurEls.has(curManual)) {
+            revealedMaskEls.delete(curManual);
+            clearProtectedStyleProps(curManual, true);
         }
         acted = true;
-        curManual = closestComposed(parentComposed(curManual), ".leakveil-manual-blur");
+        curManual = nextManual;
     }
-    const masked = closestComposed(el, `[${MASK_ATTR}]`);
+    const masked = closestOwnedComposed(el, isOwnedAutoMask);
     if (masked) {
         toggleElementReveal(masked, true);
         acted = true;
     }
-    let curClick = closestComposed(el, ".leakveil-clickblurred");
+    let curClick = closestOwnedComposed(el, (n) => ownedClickBlurEls.has(n));
     while (curClick) {
+        const nextClick = closestOwnedComposed(parentComposed(curClick), (n) => ownedClickBlurEls.has(n));
         toggleElementReveal(curClick, true);
         acted = true;
-        curClick = closestComposed(parentComposed(curClick), ".leakveil-clickblurred");
+        curClick = nextClick;
     }
+    takeObserverRecords();
     return acted;
 }
 function resetOverridesIn(root) {
-    root.querySelectorAll(".leakveil-manual-blur, .leakveil-clickblurred").forEach((el) => {
-        el.classList.remove("leakveil-manual-blur", "leakveil-clickblurred");
+    for (const el of Array.from(ownedManualBlurEls)) {
+        if (!isElementInRoot(el, root))
+            continue;
+        ownedManualBlurEls.delete(el);
+        withInternalMutation(() => {
+            el.classList.remove(CLS_MANUALBLUR);
+        });
+        const meta = revealedMeta.get(el);
+        if (meta) {
+            meta.hadManual = false;
+            meta.manual = false;
+        }
+        if (!isOwnedAutoMask(el) && !ownedClickBlurEls.has(el)) {
+            revealedMaskEls.delete(el);
+            revealedMeta.delete(el);
+            clearProtectedStyleProps(el, true);
+        }
+    }
+    for (const el of Array.from(ownedClickBlurEls)) {
+        if (!isElementInRoot(el, root))
+            continue;
+        ownedClickBlurEls.delete(el);
+        withInternalMutation(() => {
+            el.classList.remove(CLS_CLICKBLUR);
+        });
+        const meta = revealedMeta.get(el);
+        if (meta) {
+            meta.hadClick = false;
+            meta.click = false;
+        }
+        if (!isOwnedAutoMask(el)) {
+            revealedMaskEls.delete(el);
+            revealedMeta.delete(el);
+            clearProtectedStyleProps(el, true);
+        }
+    }
+    const seenGroups = new Set();
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (!isElementInRoot(el, root) || !revealedMaskEls.has(el))
+            continue;
         const meta = revealedMeta.get(el);
         if (meta) {
             meta.hadManual = false;
             meta.hadClick = false;
-            meta.manual = false;
-            meta.click = false;
         }
-        if (el.getAttribute("title") === MASK_TITLE && !el.hasAttribute(MASK_ATTR))
-            el.removeAttribute("title");
-    });
-    const seenGroups = new Set();
-    root.querySelectorAll(`[${REVEALED_ATTR}]`).forEach((el) => {
-        if (el.hasAttribute(MASK_ATTR)) {
-            const meta = revealedMeta.get(el);
-            if (meta) {
-                meta.hadManual = false;
-                meta.hadClick = false;
-            }
-            const grp = maskGroups.get(el);
-            if (grp) {
-                if (seenGroups.has(grp))
-                    return;
-                seenGroups.add(grp);
-            }
-            setAutoElementRevealed(el, false);
+        const grp = maskGroups.get(el);
+        if (grp) {
+            if (seenGroups.has(grp))
+                continue;
+            seenGroups.add(grp);
         }
-        else {
-            el.removeAttribute(REVEALED_ATTR);
-            revealedMeta.delete(el);
-            if (el.getAttribute("title") === MASK_TITLE)
-                el.removeAttribute("title");
+        setAutoElementRevealed(el, false);
+    }
+    for (const el of Array.from(ownedReadonlyInputs)) {
+        if (!isElementInRoot(el, root) || !revealedMaskEls.has(el))
+            continue;
+        const meta = revealedMeta.get(el);
+        if (meta) {
+            meta.hadManual = false;
+            meta.hadClick = false;
         }
-    });
+        setAutoElementRevealed(el, false);
+    }
+    takeObserverRecords();
 }
 function resetAllPageOverrides() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     clickblurGen++;
     rememberedSelectors = [];
     rememberedLoaded = true;
@@ -2442,30 +3141,54 @@ function resetAllPageOverrides() {
     if (origin) {
         void (async () => {
             let res;
-            try {
-                res = await chrome.runtime.sendMessage({
-                    type: "leakveil:clearOriginClickblur",
-                    origin,
-                });
+            let noReceiver = false;
+            if (typeof chrome?.runtime?.sendMessage !== "function") {
+                noReceiver = true;
             }
-            catch {
-                res = undefined;
+            else {
+                try {
+                    res = await chrome.runtime.sendMessage({
+                        type: "leakveil:clearOriginClickblur",
+                        origin,
+                    });
+                }
+                catch (err) {
+                    if (isContextInvalidatedError(err) || !isExtensionContextValid()) {
+                        teardownInvalidatedContext();
+                        return;
+                    }
+                    if (isNoReceiverError(err))
+                        noReceiver = true;
+                    else
+                        return;
+                }
+            }
+            if (!isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                return;
             }
             if (res && (res.ok === true || res.ok === false))
                 return;
+            const allowFallback = noReceiver ||
+                res === undefined ||
+                (res && typeof res === "object" && !hasOwn(res, "ok"));
+            if (!allowFallback)
+                return;
             try {
                 const all = ((await chrome.storage.local.get(CLICKBLUR_KEY))[CLICKBLUR_KEY] || {});
-                if (Object.prototype.hasOwnProperty.call(all, origin)) {
+                if (hasOwn(all, origin)) {
                     delete all[origin];
                     await chrome.storage.local.set({ [CLICKBLUR_KEY]: all });
                 }
             }
-            catch {
-                /* storage unavailable */
+            catch (err) {
+                if (isContextInvalidatedError(err) || !isExtensionContextValid())
+                    teardownInvalidatedContext();
             }
         })();
     }
     pruneDisconnectedShadowRoots();
+    pruneDisconnectedOwned();
     resetOverridesIn(document);
     for (const root of observedRoots.keys()) {
         if (root instanceof ShadowRoot)
@@ -2478,30 +3201,44 @@ function resetAllPageOverrides() {
 let panicOn = false;
 let panicOverlayEl = null; // private reference: a page-owned element with the same id must not count as ours
 let openModalDialogs = [];
+const PANIC_STYLES = {
+    position: "fixed", inset: "0", "z-index": "2147483647",
+    width: "100vw", height: "100vh", margin: "0", padding: "0", border: "0",
+    "box-sizing": "border-box", "max-width": "none", "max-height": "none",
+    overflow: "hidden",
+    background: "#0d1117", display: "flex", "align-items": "center",
+    "justify-content": "center", color: "#8b949e", font: "14px/1.4 monospace",
+    cursor: "pointer", "pointer-events": "auto",
+    opacity: "1", visibility: "visible", filter: "none",
+    transform: "none", scale: "none", translate: "none", rotate: "none",
+    "clip-path": "none", "mask-image": "none", "mix-blend-mode": "normal",
+    "content-visibility": "visible",
+};
+const expectedPanicStyleText = new WeakMap();
 function applyPanicStyles(el) {
     // inline with !important: no global #id rule that would style page-owned elements.
     // the popover UA sheet sets width/height fit-content, margin auto, padding and a
     // border, so the box is pinned back to the full viewport here as well.
-    const styles = {
-        position: "fixed", inset: "0", "z-index": "2147483647",
-        width: "100vw", height: "100vh", margin: "0", padding: "0", border: "0",
-        "box-sizing": "border-box", "max-width": "none", "max-height": "none",
-        overflow: "hidden",
-        background: "#0d1117", display: "flex", "align-items": "center",
-        "justify-content": "center", color: "#8b949e", font: "14px/1.4 monospace",
-        cursor: "pointer", "pointer-events": "auto",
-        opacity: "1", visibility: "visible", filter: "none",
-        transform: "none", scale: "none", translate: "none", rotate: "none",
-        "clip-path": "none", "mask-image": "none", "mix-blend-mode": "normal",
-        "content-visibility": "visible",
-    };
-    for (const [name, value] of Object.entries(styles))
-        el.style.setProperty(name, value, "important");
+    if (!el || !el.style)
+        return false;
+    const expected = expectedPanicStyleText.get(el);
+    if (expected && el.style.cssText === expected)
+        return false;
+    withInternalMutation(() => {
+        el.style.cssText = "";
+        for (const [name, value] of Object.entries(PANIC_STYLES)) {
+            el.style.setProperty(name, value, "important");
+        }
+    });
+    expectedPanicStyleText.set(el, el.style.cssText);
+    return true;
 }
 function panicOverlayInTopLayer(el) {
     try { return el.matches(":popover-open"); } catch (_) { return false; }
 }
 function refreshOpenModalDialogs() {
+    if (typeof document === "undefined" || !document)
+        return openModalDialogs;
     const liveModals = new Set();
     const roots = [document];
     for (const root of observedRoots.keys()) {
@@ -2528,15 +3265,29 @@ function panicMountPoint() {
     // an open modal <dialog> makes the rest of the document inert, top-layer
     // elements included: the cover would paint over the dialog but no longer be
     // hit-testable/clickable. mounting inside the topmost modal keeps it live.
+    if (typeof document === "undefined" || !document)
+        return null;
     const modals = refreshOpenModalDialogs();
     if (modals.length)
         return modals[modals.length - 1];
-    return document.documentElement;
+    return document.documentElement || null;
 }
 function onPopoverToggle(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (!panicOn || !panicOverlayEl || !panicOverlayEl.isConnected)
         return;
-    if (e.newState !== "open" || e.target === panicOverlayEl)
+    if (e.target === panicOverlayEl) {
+        if (e.newState === "closed" && panicOverlayEl.hasAttribute("popover")) {
+            try { panicOverlayEl.showPopover(); } catch (_) { }
+        }
+        return;
+    }
+    if (e.newState !== "open")
+        return;
+    if (!e.target || upperTag(e.target) === "DETAILS" || !e.target.hasAttribute?.("popover"))
         return;
     if (panicOverlayEl.hasAttribute("popover")) {
         try { panicOverlayEl.hidePopover(); } catch (_) { }
@@ -2554,24 +3305,27 @@ function showPanicOverlay() {
     }
     catch (_) { /* ignore */ }
     const el = document.createElement("div");
-    el.id = "leakveil-panic-overlay";
+    el.id = PANIC_OVERLAY_ID;
     el.setAttribute("role", "dialog");
     el.setAttribute("aria-modal", "true");
     el.setAttribute("tabindex", "-1");
     el.textContent = "LeakVeil panic mode - press panic shortcut or click to dismiss";
     applyPanicStyles(el);
     el.addEventListener("click", (e) => {
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         if (!e.isTrusted)
             return;
         e.preventDefault();
         e.stopPropagation();
         togglePanic(false);
-        try {
-            Promise.resolve(chrome.runtime.sendMessage({ type: "leakveil:panic-dismiss" })).catch(() => { });
-        }
-        catch (_) { /* runtime unavailable */ }
+        safeRuntimeNotify({ type: "leakveil:panic-dismiss" });
     });
-    mount.appendChild(el);
+    withInternalMutation(() => {
+        mount.appendChild(el);
+    });
     // top layer: a z-index, however large, does not cover <dialog>.showModal() or
     // popovers. manual popover = no light dismiss, our own click handler closes it.
     if (typeof el.showPopover === "function") {
@@ -2594,36 +3348,51 @@ function togglePanic(force) {
     const shouldEnable = force !== undefined ? force : !visible;
     panicOn = shouldEnable;
     if (shouldEnable) {
+        if (!isExtensionContextValid()) {
+            panicOn = false;
+            return;
+        }
         if (document.documentElement)
             collectShadowRoots(document.documentElement, []);
         if (!visible) {
             panicOverlayEl = showPanicOverlay();
         }
-        else if (panicOverlayEl.hasAttribute("popover") && !panicOverlayInTopLayer(panicOverlayEl)) {
-            try { panicOverlayEl.showPopover(); } catch (_) { } // page closed it: reopen
+        else {
+            applyPanicStyles(panicOverlayEl);
+            if (panicOverlayEl.hasAttribute("popover") && !panicOverlayInTopLayer(panicOverlayEl)) {
+                try { panicOverlayEl.showPopover(); } catch (_) { } // page closed it: reopen
+            }
         }
+        takeObserverRecords();
     }
     else if (panicOverlayEl) {
         try { panicOverlayEl.hidePopover(); } catch (_) { }
-        panicOverlayEl.remove();
+        withInternalMutation(() => {
+            panicOverlayEl.remove();
+        });
         panicOverlayEl = null;
+        takeObserverRecords();
     }
 }
 function syncPanicOverlay() {
     if (!panicOn)
-        return;
+        return false;
     if (!panicOverlayEl || !panicOverlayEl.isConnected) {
         togglePanic(true);
-        return;
+        return true;
     }
+    let changed = applyPanicStyles(panicOverlayEl);
     const mount = panicMountPoint();
     if (!mount)
-        return;
+        return changed;
     if (panicOverlayEl.parentNode !== mount) {
         if (panicOverlayEl.hasAttribute("popover")) {
             try { panicOverlayEl.hidePopover(); } catch (_) { }
         }
-        mount.appendChild(panicOverlayEl);
+        withInternalMutation(() => {
+            mount.appendChild(panicOverlayEl);
+        });
+        changed = true;
         if (typeof panicOverlayEl.showPopover === "function") {
             try {
                 panicOverlayEl.setAttribute("popover", "manual");
@@ -2636,38 +3405,46 @@ function syncPanicOverlay() {
     }
     else if (panicOverlayEl.hasAttribute("popover") && !panicOverlayInTopLayer(panicOverlayEl)) {
         try { panicOverlayEl.showPopover(); } catch (_) { }
+        changed = true;
     }
+    return changed;
 }
 // ---------------------------------------------------------------- messages ----
 function countLiveMasks() {
     pruneDisconnectedShadowRoots();
-    const roots = [document];
-    for (const root of observedRoots.keys()) {
-        if (root instanceof ShadowRoot && root.host?.isConnected)
-            roots.push(root);
-    }
+    pruneDisconnectedOwned();
     const seenGroups = new Set();
     const countedEls = new Set();
     let count = 0;
-    for (const root of roots) {
-        root.querySelectorAll(`[${MASK_ATTR}]`).forEach((el) => {
-            if (!el.isConnected || el.getAttribute(REVEALED_ATTR) === "1")
-                return;
-            countedEls.add(el);
-            const grp = maskGroups.get(el);
-            if (grp) {
-                if (seenGroups.has(grp))
-                    return;
-                seenGroups.add(grp);
-            }
-            count++;
-        });
-        root.querySelectorAll(".leakveil-clickblurred, .leakveil-manual-blur").forEach((el) => {
-            if (!el.isConnected || el.getAttribute(REVEALED_ATTR) === "1" || countedEls.has(el))
-                return;
-            countedEls.add(el);
-            count++;
-        });
+    for (const el of ownedMaskSpans) {
+        if (!el.isConnected || revealedMaskEls.has(el))
+            continue;
+        countedEls.add(el);
+        const grp = maskGroups.get(el);
+        if (grp) {
+            if (seenGroups.has(grp))
+                continue;
+            seenGroups.add(grp);
+        }
+        count++;
+    }
+    for (const el of ownedReadonlyInputs) {
+        if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
+            continue;
+        countedEls.add(el);
+        count++;
+    }
+    for (const el of ownedClickBlurEls) {
+        if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
+            continue;
+        countedEls.add(el);
+        count++;
+    }
+    for (const el of ownedManualBlurEls) {
+        if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
+            continue;
+        countedEls.add(el);
+        count++;
     }
     return count;
 }
@@ -2675,6 +3452,10 @@ let badgeTimer = null;
 let lastBadgeKey = "";
 let hasSentInitialBadge = false;
 function emitBadgeUpdate() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     const count = countLiveMasks();
     const key = `${count}|${sitePaused ? 1 : 0}|${autoEnabled ? 1 : 0}|${appliedRevision}`;
     if (key === lastBadgeKey)
@@ -2682,7 +3463,11 @@ function emitBadgeUpdate() {
     lastBadgeKey = key;
     const initial = !hasSentInitialBadge;
     hasSentInitialBadge = true;
-    const rollbackOnFail = () => {
+    const rollbackOnFail = (err) => {
+        if (isContextInvalidatedError(err) || !isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         if (lastBadgeKey === key)
             lastBadgeKey = "";
         if (initial)
@@ -2698,11 +3483,15 @@ function emitBadgeUpdate() {
             initial,
         })).catch(rollbackOnFail);
     }
-    catch {
-        rollbackOnFail();
+    catch (err) {
+        rollbackOnFail(err);
     }
 }
 function reportBadge(immediate = false) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (immediate) {
         clearTimeout(badgeTimer);
         badgeTimer = null;
@@ -2712,10 +3501,20 @@ function reportBadge(immediate = false) {
     clearTimeout(badgeTimer);
     badgeTimer = setTimeout(() => {
         badgeTimer = null;
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         emitBadgeUpdate();
     }, 30);
 }
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+function onRuntimeMessage(msg, sender, sendResponse) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return false;
+    }
+    if (sender && sender.id && sender.id !== chrome.runtime.id)
+        return false;
     switch (msg?.type) {
         case "leakveil:panic":
             togglePanic(typeof msg.state === "boolean" ? msg.state : undefined);
@@ -2772,7 +3571,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             break;
     }
     return false;
-});
+}
+chrome.runtime.onMessage.addListener(onRuntimeMessage);
 // Live settings propagation: options/popup writes take effect on open pages
 // without a reload or a per-tab message. Debounced (one logical change can
 // produce several storage writes) and coalesced (never two rescans at once).
@@ -2781,27 +3581,53 @@ let initAgain = false;
 let initialized = false;
 let appliedRevision = 0;
 function requestReinit() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     initAgain = true;
     if (!initRunning)
-        void runInitLoop().catch((error) => console.error("LeakVeil reinitialization failed", error));
+        void runInitLoop().catch((error) => {
+            if (isContextInvalidatedError(error) || !isExtensionContextValid())
+                teardownInvalidatedContext();
+            else
+                console.error("LeakVeil reinitialization failed", error);
+        });
 }
 async function runInitLoop() {
     initRunning = true;
     try {
         while (initAgain) {
+            if (!isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                return;
+            }
             initAgain = false;
             await init(initialized);
+            if (!isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                return;
+            }
             initialized = true;
         }
     }
     finally {
         initRunning = false;
-        if (initAgain)
-            void runInitLoop().catch((error) => console.error("LeakVeil reinitialization failed", error));
+        if (initAgain && isExtensionContextValid())
+            void runInitLoop().catch((error) => {
+                if (isContextInvalidatedError(error) || !isExtensionContextValid())
+                    teardownInvalidatedContext();
+                else
+                    console.error("LeakVeil reinitialization failed", error);
+            });
     }
 }
 let settingsRescanTimer = null;
-chrome.storage.onChanged.addListener((changes, area) => {
+function onStorageChanged(changes, area) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     if (area !== "local")
         return;
     if (changes[CLICKBLUR_KEY]) {
@@ -2826,9 +3652,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (changes[SETTINGS_KEY]) {
         clearTimeout(settingsRescanTimer);
-        settingsRescanTimer = setTimeout(requestReinit, 150);
+        settingsRescanTimer = setTimeout(() => {
+            settingsRescanTimer = null;
+            if (!isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                return;
+            }
+            requestReinit();
+        }, 150);
     }
-});
+}
+chrome.storage?.onChanged?.addListener?.(onStorageChanged);
 function maskStillMatchesPatterns(el, grp) {
     const tag = upperTag(el);
     if (tag === "INPUT" || tag === "TEXTAREA") {
@@ -2847,29 +3681,35 @@ function maskStillMatchesPatterns(el, grp) {
 function restoreMasksIn(root, { keepRevealed = false } = {}) {
     const keptGroups = new Set();
     const strippedGroups = new Set();
-    root.querySelectorAll(`[${MASK_ATTR}]`).forEach((el) => {
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (!isElementInRoot(el, root))
+            continue;
         const grp = maskGroups.get(el);
-        if (keepRevealed && el.getAttribute(REVEALED_ATTR) === "1") {
+        if (keepRevealed && revealedMaskEls.has(el)) {
             if (grp) {
                 if (keptGroups.has(grp))
-                    return;
+                    continue;
                 if (!strippedGroups.has(grp) && maskStillMatchesPatterns(el, grp)) {
                     keptGroups.add(grp);
-                    return;
+                    continue;
                 }
                 strippedGroups.add(grp);
             }
             else if (maskStillMatchesPatterns(el, null)) {
-                return;
+                continue;
             }
         }
-        if (upperTag(el) === "INPUT" || upperTag(el) === "TEXTAREA") {
-            unmaskReadonlyInput(el);
-            revealedMeta.delete(el);
-            return;
-        }
         stripAutoMaskFromElement(el, true);
-    });
+    }
+    for (const el of Array.from(ownedReadonlyInputs)) {
+        if (!isElementInRoot(el, root))
+            continue;
+        if (keepRevealed && revealedMaskEls.has(el) && maskStillMatchesPatterns(el, null))
+            continue;
+        unmaskReadonlyInput(el);
+        revealedMaskEls.delete(el);
+        revealedMeta.delete(el);
+    }
 }
 function getEffectiveHostname() {
     const direct = normalizeHostname(location.hostname || "");
@@ -2902,8 +3742,29 @@ function getEffectiveHostname() {
 // -------------------------------------------------------------------- init ----
 let lastActiveProfileKey = null;
 let domContentLoadedBound = false;
+function onDomContentLoaded() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
+    injectStyles();
+    if (autoEnabled && document.documentElement) {
+        scanRoot(document.documentElement, { deferPixelate: true });
+    }
+    if (!sitePaused) {
+        applyRemembered();
+    }
+    takeObserverRecords();
+    liftBootVeil();
+    lastBadgeKey = "";
+    reportBadge(true);
+}
 async function init(rescan = false) {
     try {
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
         injectStyles();
         const needClickblur = !rememberedLoaded;
         const cbGen = needClickblur ? ++clickblurGen : 0;
@@ -2914,8 +3775,16 @@ async function init(rescan = false) {
                 needClickblur ? [SETTINGS_KEY, CLICKBLUR_KEY] : SETTINGS_KEY,
             );
         }
-        catch {
+        catch (err) {
+            if (isContextInvalidatedError(err) || !isExtensionContextValid()) {
+                teardownInvalidatedContext();
+                return;
+            }
             storageRes = null;
+        }
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
         }
         const raw = storageRes?.[SETTINGS_KEY];
         if (needClickblur && cbGen === clickblurGen) {
@@ -2944,6 +3813,7 @@ async function init(rescan = false) {
         lastActiveProfileKey = activeProfileKey;
         patterns = buildPatterns(rawProfile);
         pruneDisconnectedShadowRoots();
+        pruneDisconnectedOwned();
         if (rescan) {
             pending.clear();
             readonlyScanNeeded = false;
@@ -2986,26 +3856,18 @@ async function init(rescan = false) {
         }
         if (document.readyState === "loading" && !domContentLoadedBound) {
             domContentLoadedBound = true;
-            document.addEventListener("DOMContentLoaded", () => {
-                injectStyles();
-                if (autoEnabled && document.documentElement) {
-                    scanRoot(document.documentElement, { deferPixelate: true });
-                }
-                if (!sitePaused) {
-                    applyRemembered();
-                }
-                takeObserverRecords();
-                liftBootVeil();
-                lastBadgeKey = "";
-                reportBadge(true);
-            }, { once: true });
+            document.addEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
         }
     }
     finally {
         liftBootVeil();
     }
 }
-window.addEventListener("pagehide", () => {
+function onPageHide() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     disablePickMode();
     let isSubframe = false;
     try {
@@ -3016,36 +3878,47 @@ window.addEventListener("pagehide", () => {
     }
     if (!isSubframe)
         return;
-    try {
-        Promise.resolve(chrome.runtime.sendMessage({
-            type: "leakveil:badgeUpdate",
-            count: 0,
-            sitePaused,
-            enabled: autoEnabled,
-            appliedRevision,
-            initial: false,
-        })).catch(() => { });
+    safeRuntimeNotify({
+        type: "leakveil:badgeUpdate",
+        count: 0,
+        sitePaused,
+        enabled: autoEnabled,
+        appliedRevision,
+        initial: false,
+    });
+}
+function onPageShow(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
     }
-    catch {
-        /* runtime unavailable */
-    }
-});
-window.addEventListener("pageshow", (e) => {
     if (!e.persisted)
         return;
     lastBadgeKey = "";
     rememberedLoaded = false;
     reportBadge(true);
     requestReinit();
-});
-document.addEventListener("prerenderingchange", () => {
+}
+function onPrerenderingChange() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     lastBadgeKey = "";
     hasSentInitialBadge = false;
     reportBadge(true);
-});
+}
+window.addEventListener("pagehide", onPageHide);
+window.addEventListener("pageshow", onPageShow);
+document.addEventListener("prerenderingchange", onPrerenderingChange);
 // Slow fallback sweep for remembered click-blurs, late attachShadow & readonly inputs
-setInterval(() => {
+let periodicSweepInterval = setInterval(() => {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
     pruneDisconnectedShadowRoots();
+    pruneDisconnectedOwned();
     if (document.visibilityState !== "visible")
         return;
     let changed = 0;
@@ -3068,4 +3941,119 @@ setInterval(() => {
         reportBadge();
     }
 }, 30000);
+let teardownRan = false;
+function teardownInvalidatedContext() {
+    if (teardownRan)
+        return;
+    teardownRan = true;
+    contextInvalidated = true;
+    autoEnabled = false;
+    sitePaused = false;
+    panicOn = false;
+    initAgain = false;
+    scanScheduled = false;
+    readonlyScanNeeded = false;
+    clickBlurPending = false;
+    pending.clear();
+    liftBootVeil();
+    cancelRafPixelate();
+    clearTimeout(scanTimer);
+    scanTimer = null;
+    clearTimeout(badgeTimer);
+    badgeTimer = null;
+    clearTimeout(settingsRescanTimer);
+    settingsRescanTimer = null;
+    if (periodicSweepInterval !== null) {
+        clearInterval(periodicSweepInterval);
+        periodicSweepInterval = null;
+    }
+    for (const [root, mo] of observedRoots.entries()) {
+        try {
+            mo.disconnect();
+        }
+        catch {
+            /* ignore */
+        }
+        if (root instanceof ShadowRoot) {
+            try {
+                root.removeEventListener("toggle", onPopoverToggle, true);
+            }
+            catch {
+                /* ignore */
+            }
+        }
+    }
+    observedRoots.clear();
+    disablePickMode();
+    document.removeEventListener("click", onDocumentClick, true);
+    document.removeEventListener("contextmenu", onDocumentContextMenu, true);
+    for (const evName of ["change", "focus", "blur"]) {
+        document.removeEventListener(evName, onReadonlyInputEvent, true);
+    }
+    document.removeEventListener("toggle", onPopoverToggle, true);
+    document.removeEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
+    document.removeEventListener("prerenderingchange", onPrerenderingChange);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
+    try {
+        chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    }
+    catch {
+        /* context already gone */
+    }
+    try {
+        chrome.storage?.onChanged?.removeListener?.(onStorageChanged);
+    }
+    catch {
+        /* context already gone */
+    }
+    togglePanic(false);
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (el.isConnected)
+            stripAutoMaskFromElement(el, false);
+        else
+            ownedMaskSpans.delete(el);
+    }
+    for (const el of Array.from(ownedReadonlyInputs)) {
+        unmaskReadonlyInput(el);
+        revealedMaskEls.delete(el);
+        revealedMeta.delete(el);
+    }
+    for (const el of Array.from(ownedClickBlurEls)) {
+        ownedClickBlurEls.delete(el);
+        withInternalMutation(() => {
+            el.classList.remove(CLS_CLICKBLUR);
+        });
+        clearProtectedStyleProps(el, true);
+        revealedMaskEls.delete(el);
+        revealedMeta.delete(el);
+    }
+    for (const el of Array.from(ownedManualBlurEls)) {
+        ownedManualBlurEls.delete(el);
+        withInternalMutation(() => {
+            el.classList.remove(CLS_MANUALBLUR);
+        });
+        clearProtectedStyleProps(el, true);
+        revealedMaskEls.delete(el);
+        revealedMeta.delete(el);
+    }
+    if (leakveilStyleEl) {
+        try {
+            leakveilStyleEl.remove();
+        }
+        catch {
+            /* ignore */
+        }
+        leakveilStyleEl = null;
+    }
+    for (const st of injectedShadowStyles) {
+        try {
+            st.remove();
+        }
+        catch {
+            /* ignore */
+        }
+    }
+    injectedShadowStyles.clear();
+}
 requestReinit(); // first load goes through the same serialized loop

@@ -6,11 +6,12 @@ const CLICKBLUR_KEY = "leakveil:clickblur";
 const MAX_SELECTOR_LEN = 512;
 const MAX_SELECTORS_PER_ORIGIN = 200;
 const MAX_CUSTOM_WORDS = 1000;
+const MAX_CUSTOM_WORD_LEN = 128;
 const MAX_PROFILE_NAME_LEN = 60;
 const DEFAULT_PROFILE = {
     name: "Default",
     enabled: true,
-    mode: "blur",
+    mode: "solid",
     patterns: { apiKey: true, email: true, phone: true, ip: true, card: true },
     customWords: [],
 };
@@ -80,7 +81,16 @@ function normalizeSettings(raw) {
             }
             const trimmedName = typeof prof.name === "string" ? prof.name.trim() : "";
             const customWords = Array.isArray(prof.customWords)
-                ? prof.customWords.filter((w) => typeof w === "string").map((w) => w.trim()).filter(Boolean)
+                ? prof.customWords
+                    .filter((w) => typeof w === "string")
+                    .map((w) => w.trim())
+                    .filter((w) => {
+                        if (!w || w.length > MAX_CUSTOM_WORD_LEN * 2)
+                            return false;
+                        const len = [...w].length;
+                        return len >= 2 && len <= MAX_CUSTOM_WORD_LEN && /[\p{L}\p{N}]/u.test(w);
+                    })
+                    .slice(0, MAX_CUSTOM_WORDS)
                 : [];
             normalizedProfiles[id] = {
                 name: trimmedName || id,
@@ -119,14 +129,29 @@ function parseCustomWords(rawText) {
     const words = [];
     const seen = new Set();
     let droppedShort = 0;
+    let droppedLong = 0;
+    let droppedInvalid = 0;
     let droppedDupes = 0;
     let droppedCap = 0;
     for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed)
             continue;
-        if ([...trimmed].length < 2) {
+        if (trimmed.length > MAX_CUSTOM_WORD_LEN * 2) {
+            droppedLong++;
+            continue;
+        }
+        const cpLen = [...trimmed].length;
+        if (cpLen < 2) {
             droppedShort++;
+            continue;
+        }
+        if (cpLen > MAX_CUSTOM_WORD_LEN) {
+            droppedLong++;
+            continue;
+        }
+        if (!/[\p{L}\p{N}]/u.test(trimmed)) {
+            droppedInvalid++;
             continue;
         }
         const key = normalizeDigits(trimmed).toLowerCase();
@@ -141,7 +166,7 @@ function parseCustomWords(rawText) {
         seen.add(key);
         words.push(trimmed);
     }
-    return { words, droppedShort, droppedDupes, droppedCap };
+    return { words, droppedShort, droppedLong, droppedInvalid, droppedDupes, droppedCap };
 }
 function normalizeClickblur(raw) {
     const out = Object.create(null);
@@ -802,6 +827,10 @@ function save() {
             const notes = [];
             if (trimInfo?.droppedShort)
                 notes.push(`${trimInfo.droppedShort} short`);
+            if (trimInfo?.droppedLong)
+                notes.push(`${trimInfo.droppedLong} too long (max ${MAX_CUSTOM_WORD_LEN} chars)`);
+            if (trimInfo?.droppedInvalid)
+                notes.push(`${trimInfo.droppedInvalid} invalid (need letter or number)`);
             if (trimInfo?.droppedDupes)
                 notes.push(`${trimInfo.droppedDupes} duplicate`);
             if (trimInfo?.droppedCap)

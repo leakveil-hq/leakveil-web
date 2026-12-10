@@ -450,7 +450,7 @@ async function ready(window) {
         for (const fn of changeListeners) fn({ [SETTINGS_KEY]: { newValue: undefined } }, "local");
         await sleep(30);
         check("storage.onChanged with newValue===undefined switches deleted clean profile to defaults",
-            d.getElementById("profileSelect").value === "default" && d.getElementById("profileMode").value === "blur");
+            d.getElementById("profileSelect").value === "default" && d.getElementById("profileMode").value === "solid");
         check("no VirtualConsole errors (test 7b)", vcErrors.length === 0);
     }
     finally { dom.window.close(); }
@@ -610,6 +610,30 @@ async function ready(window) {
             store[SETTINGS_KEY].pausedHosts.length === 0 &&
             JSON.stringify(store[CLICKBLUR_KEY]) === JSON.stringify({ "https://a.example": ["#y"] }));
         check("no VirtualConsole errors (test 10)", vcErrors.length === 0);
+    }
+    finally { dom.window.close(); }
+}
+
+// --- 11. Fresh install defaults to solid + invalid/overlong custom words feedback ---
+{
+    const { dom, window, store, vcErrors } = makePage(undefined);
+    try {
+        await ready(window);
+        const d = window.document;
+        check("fresh install: #profileMode defaults to 'solid'",
+            d.getElementById("profileMode").value === "solid");
+        d.getElementById("customWords").value = `!!!\n${"a".repeat(129)}\nValidTerm`;
+        d.getElementById("customWords").dispatchEvent(new window.Event("input"));
+        d.getElementById("save").click();
+        await sleep(80);
+        const savedWords = store[SETTINGS_KEY].profiles.default.customWords;
+        const savedMsg = d.getElementById("saved").textContent;
+        check("custom words: drops symbol-only '!!!' and >128-char word, keeps ValidTerm, notifies user",
+            JSON.stringify(savedWords) === JSON.stringify(["ValidTerm"]) &&
+            d.getElementById("customWords").value === "ValidTerm" &&
+            savedMsg.includes("1 too long") &&
+            savedMsg.includes("1 invalid"));
+        check("no VirtualConsole errors (test 11)", vcErrors.length === 0);
     }
     finally { dom.window.close(); }
 }

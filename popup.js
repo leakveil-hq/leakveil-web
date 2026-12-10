@@ -6,7 +6,7 @@ const DEFAULT_PICK_LABEL = "Click-to-blur an element";
 const DEFAULT_PROFILE = {
     name: "Default",
     enabled: true,
-    mode: "blur",
+    mode: "solid",
     patterns: { apiKey: true, email: true, phone: true, ip: true, card: true },
     customWords: [],
 };
@@ -19,6 +19,8 @@ const DEFAULT_SETTINGS = {
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_MODES = new Set(["blur", "pixelate", "solid", "fake"]);
 const PATTERN_KEYS = ["apiKey", "email", "phone", "ip", "card"];
+const MAX_CUSTOM_WORDS = 1000;
+const MAX_CUSTOM_WORD_LEN = 128;
 function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -66,7 +68,16 @@ function normalizeSettings(raw) {
             }
             const trimmedName = typeof prof.name === "string" ? prof.name.trim() : "";
             const customWords = Array.isArray(prof.customWords)
-                ? prof.customWords.filter((w) => typeof w === "string").map((w) => w.trim()).filter(Boolean)
+                ? prof.customWords
+                    .filter((w) => typeof w === "string")
+                    .map((w) => w.trim())
+                    .filter((w) => {
+                        if (!w || w.length > MAX_CUSTOM_WORD_LEN * 2)
+                            return false;
+                        const len = [...w].length;
+                        return len >= 2 && len <= MAX_CUSTOM_WORD_LEN && /[\p{L}\p{N}]/u.test(w);
+                    })
+                    .slice(0, MAX_CUSTOM_WORDS)
                 : [];
             normalizedProfiles[id] = {
                 name: trimmedName || id,

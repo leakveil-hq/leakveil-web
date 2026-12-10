@@ -132,6 +132,10 @@ check("content handles leakveil:panic and leakveil:contextUnblur",
 check("solid mode forces text-fill-color transparent", content.includes("-webkit-text-fill-color: transparent !important"));
 check("solid mode survives forced-colors (high contrast)", content.includes("forced-color-adjust: none !important"));
 check("solid mode enforces user-select: none !important", content.includes("user-select: none !important"));
+check("content.js uses inline opacity boot veil and does not write data-leakveil or Alt+Click title attributes",
+    !content.includes("data-leakveil") &&
+    !content.includes("Alt+Click to reveal/hide") &&
+    content.includes('setProperty("opacity", "0", "important")'));
 check("panic overlay uses kebab-case z-index", content.includes('"z-index": "2147483647"'));
 const popupHtml = readFileSync(new URL("popup.html", root), "utf8");
 check("popup switches use <span class=\"switch\"> + role=\"switch\" + aria-hidden slider",
@@ -182,17 +186,13 @@ check("package-store.mjs uses fileURLToPath for cross-platform path resolution",
 const contentCss = readFileSync(new URL("content.css", root), "utf8");
 check("content.css has 0 external URLs and 0 @import directives",
     !/url\s*\(/i.test(contentCss) && !/@import\b/i.test(contentCss));
-check("content.css contains boot veil and all core masking rules",
-    contentCss.includes("html.leakveil-boot-veil") &&
-    contentCss.includes("opacity: 0 !important") &&
-    contentCss.includes(".leakveil-masked") &&
-    contentCss.includes(".lv-mode-blur") &&
-    contentCss.includes(".lv-mode-solid") &&
-    contentCss.includes(".lv-mode-pixelate") &&
-    contentCss.includes(".lv-mode-fake") &&
-    contentCss.includes(".leakveil-clickblurred") &&
-    contentCss.includes(".leakveil-manual-blur") &&
-    contentCss.includes("data-leakveil-revealed"));
+check("content.css contains zero static fingerprinting selectors",
+    !contentCss.includes("leakveil-boot-veil") &&
+    !contentCss.includes(".leakveil-masked") &&
+    !contentCss.includes(".lv-mode-") &&
+    !contentCss.includes(".leakveil-clickblurred") &&
+    !contentCss.includes(".leakveil-manual-blur") &&
+    !contentCss.includes("data-leakveil"));
 const legacyBrandRe = new RegExp(["key" + "blur", "kb" + "-mode-"].join("|"), "i");
 for (const f of ["manifest.json", ...localFiles, "README.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "package.json", "package-lock.json", "scripts/package-store.mjs"]) {
     const src = readFileSync(new URL(f, root), "utf8");
