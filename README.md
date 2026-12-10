@@ -6,7 +6,7 @@ Local-only privacy masking for screen recordings and live demos. A Manifest V3 b
 
 ## Install
 
-- **Microsoft Edge:** Install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/search?q=LeakVeil+Web) (search for **LeakVeil Web**).
+- **Microsoft Edge:** Install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/iondmpghdleapcgadgnnblpfijcbdmml).
 - **Google Chrome:** Chrome Web Store review for `v1.0.1` is pending. Requires Google Chrome or Microsoft Edge `>= 114`. Until published, install unpacked below.
 - **Manual (`Load unpacked`) — Edge or Chrome:**
   1. Download and extract a release package (or run `npm run package` and select `dist/store`).
