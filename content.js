@@ -207,6 +207,111 @@ function normalizeDigits(text) {
         return String.fromCharCode(48 + (code >= 0x06F0 ? code - 0x06F0 : code - 0x0660));
     });
 }
+function prepareScanText(raw) {
+    const str = String(raw);
+    if (!/[^\x00-\x7F]/.test(str)) {
+        return { text: str, startMap: null, endMap: null };
+    }
+    const INVISIBLE_OR_DIGIT_RE = /[\u200B-\u200F\u061C\u2066-\u2069\uFEFF\u0660-\u0669\u06F0-\u06F9]/;
+    if (!INVISIBLE_OR_DIGIT_RE.test(str) && str.normalize("NFC") === str) {
+        return { text: str, startMap: null, endMap: null };
+    }
+    const outChars = [];
+    const sArr = [];
+    const eArr = [];
+    let skippedInvisibleAfterSpace = false;
+    let lastEmittedSpace = "";
+    let maybeNeedNfc = false;
+    for (let i = 0; i < str.length; ) {
+        const cp = str.codePointAt(i);
+        const step = cp > 0xFFFF ? 2 : 1;
+        if (cp === 0xFEFF || cp === 0x061C ||
+            (cp >= 0x200B && cp <= 0x200F) ||
+            (cp >= 0x2066 && cp <= 0x2069)) {
+            if (lastEmittedSpace)
+                skippedInvisibleAfterSpace = true;
+            i += step;
+            continue;
+        }
+        const ch = step === 1 ? str[i] : str.slice(i, i + step);
+        if (skippedInvisibleAfterSpace && (ch === " " || ch === "\u00A0")) {
+            skippedInvisibleAfterSpace = false;
+            i += step;
+            continue;
+        }
+        skippedInvisibleAfterSpace = false;
+        let normCh = ch;
+        if (cp >= 0x0660 && cp <= 0x0669)
+            normCh = String.fromCharCode(48 + (cp - 0x0660));
+        else if (cp >= 0x06F0 && cp <= 0x06F9)
+            normCh = String.fromCharCode(48 + (cp - 0x06F0));
+        else if (cp >= 0x0300)
+            maybeNeedNfc = true;
+        lastEmittedSpace = (normCh === " " || normCh === "\u00A0") ? normCh : "";
+        outChars.push(normCh);
+        for (let u = 0; u < normCh.length; u++) {
+            sArr.push(i);
+            eArr.push(i + step);
+        }
+        i += step;
+    }
+    const rawOut = outChars.join("");
+    if (!maybeNeedNfc || rawOut.normalize("NFC") === rawOut) {
+        return { text: rawOut, startMap: sArr, endMap: eArr };
+    }
+    const COMBINING_CH_RE = /^\p{M}$/u;
+    const units = [];
+    for (let i = 0; i < rawOut.length; ) {
+        const cp = rawOut.codePointAt(i);
+        const step = cp > 0xFFFF ? 2 : 1;
+        units.push({
+            ch: step === 1 ? rawOut[i] : rawOut.slice(i, i + step),
+            cp,
+            s: sArr[i],
+            e: eArr[i + step - 1],
+        });
+        i += step;
+    }
+    const outParts = [];
+    const startMap = [];
+    const endMap = [];
+    let cIdx = 0;
+    while (cIdx < units.length) {
+        const first = units[cIdx];
+        let cEndIdx = cIdx + 1;
+        while (cEndIdx < units.length) {
+            const nxt = units[cEndIdx];
+            if (COMBINING_CH_RE.test(nxt.ch) || (nxt.cp >= 0x1160 && nxt.cp <= 0x11FF))
+                cEndIdx++;
+            else
+                break;
+        }
+        let clusterStr = "";
+        for (let k = cIdx; k < cEndIdx; k++)
+            clusterStr += units[k].ch;
+        const norm = clusterStr.normalize("NFC");
+        outParts.push(norm);
+        if (norm === clusterStr) {
+            for (let k = cIdx; k < cEndIdx; k++) {
+                const item = units[k];
+                for (let u = 0; u < item.ch.length; u++) {
+                    startMap.push(item.s);
+                    endMap.push(item.e);
+                }
+            }
+        }
+        else {
+            const cStart = first.s;
+            const cEnd = units[cEndIdx - 1].e;
+            for (let u = 0; u < norm.length; u++) {
+                startMap.push(cStart);
+                endMap.push(cEnd);
+            }
+        }
+        cIdx = cEndIdx;
+    }
+    return { text: outParts.join(""), startMap, endMap };
+}
 function luhnValid(digits) {
     const d = normalizeDigits(digits).replace(/\D/g, "");
     if (d.length < 13 || d.length > 19 || /^(\d)\1+$/.test(d))
@@ -314,8 +419,7 @@ function buildPatterns(p) {
                 const PEM_MAX_BLOCK = 131072;
                 const PEM_HEADER_RE = /^-----BEGIN ((?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)|PGP PRIVATE KEY BLOCK)-----/;
                 let pos = 0;
-                let count = 0;
-                while (pos < scanText.length && count < 10000) {
+                while (pos < scanText.length) {
                     const bIdx = scanText.indexOf("-----BEGIN ", pos);
                     if (bIdx < 0)
                         break;
@@ -342,13 +446,24 @@ function buildPatterns(p) {
                         pushHit(bIdx, headerEnd);
                         pos = headerEnd;
                     }
-                    count++;
                 }
             },
         });
         out.push({
             kind: "apiKey",
             regex: /\b[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/g,
+        });
+        out.push({
+            kind: "apiKey",
+            requiresAnyChar: [":", "="],
+            requiresRegex: /authorization/i,
+            prefixGroup: 1,
+            valueGroup: 2,
+            regex: /((?:["'])?\bauthorization\b["']?[ \t]*[:=][ \t]*(?:["'])?Basic[ \t]+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/gi,
+            validator: (val) => val.length >= 8 &&
+                !/^(.)\1+$/.test(val) &&
+                !/^(?:placeholder|changeme|example|credentials|password|username)$/i.test(val) &&
+                ((/[A-Z]/.test(val) && /[a-z]/.test(val)) || /[0-9+/=]/.test(val)),
         });
         out.push({
             kind: "apiKey",
@@ -436,8 +551,12 @@ function buildPatterns(p) {
                 const words = val.split(/\s+/);
                 if (words.length >= 3 &&
                     words.every((w) => /^[A-Za-z0-9.,!?'():;-]+$/.test(w)) &&
-                    words.filter((w) => /^[A-Za-z]{2,}$/.test(w)).length >= 2)
-                    return false;
+                    words.filter((w) => /^[A-Za-z]{2,}$/.test(w)).length >= 2) {
+                    if (/\b(?:enter|paste|type|input|provide|please|must|should|cannot|can't|invalid|expired|missing|required|forgot|reset|change|confirm|wrong|incorrect|denied|unauthorized|forbidden|failed|error|characters?|chars?|digits?|letters?|symbols?|least|maximum|minimum|between|your|the|from|settings?|account|login|sign\s*in|password|passcode|token|secret|api\s*key|session|continue|retry|again|here|empty|blank|valid|match(?:es|ing)?|found|configured|enabled|disabled|allowed|supported)\b/i.test(val))
+                        return false;
+                    if (/^[A-Z][a-z]+ /.test(val) && /[.!?]$/.test(val))
+                        return false;
+                }
                 if (words.length >= 4 &&
                     /[^\x00-\x7F]/.test(val) &&
                     words.every((w) => /^[\p{L}\p{M}\p{N}.,!?'():;،؟-]+$/u.test(w)) &&
@@ -446,8 +565,8 @@ function buildPatterns(p) {
             }
             return true;
         };
-        const SECRET_KEY_CORE = "(?:secret[_-]?access[_-]?key|api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|(?:jwt|session|cookie|webhook|signing|app|nextauth|master|encryption|auth|client|shared|private|api)[_-]?secret|db[_-]?pass(?:word)?|password|passwd|pwd|(?:access|auth|refresh|session)[_-]?token|token)";
-        const SECRET_KEY_SRC = `(?:["'])?\\b(?<![A-Za-z0-9_]-)(?:(?:[A-Za-z0-9]+[_-]){1,16}|[A-Za-z][A-Za-z0-9]{0,24})?${SECRET_KEY_CORE}\\b["']?`;
+        const SECRET_KEY_CORE = "(?:secret[_-]?access[_-]?key|api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|(?:jwt|session|cookie|webhook|signing|app|nextauth|master|encryption|auth|client|shared|private|api)[_-]?secret|db[_-]?pass(?:word)?|password|passwd|pwd|(?:access|auth|refresh|session)[_-]?token|token)";
+        const SECRET_KEY_SRC = `(?:["'])?\\b(?<![A-Za-z0-9_]-)(?:(?:[A-Za-z0-9]+[_-]){1,16}|[A-Za-z][A-Za-z0-9]{0,24})?${SECRET_KEY_CORE}\\b(?:["'](?:[ \\t]*\\])?)?`;
         const SECRET_HINT_RE = /(?:key|pass|pwd|secret|token)/i;
         out.push({
             kind: "apiKey",
@@ -455,7 +574,7 @@ function buildPatterns(p) {
             requiresRegex: SECRET_HINT_RE,
             prefixGroup: 1,
             valueGroup: 2,
-            regex: new RegExp(`(${SECRET_KEY_SRC}\\s*[:=]\\s*")((?:\\\\.|[^"\\\\\\r\\n]){8,4096})(?=")`, "gi"),
+            regex: new RegExp(`(${SECRET_KEY_SRC}[ \\t]*[:=](?!=)[ \\t]*")((?:\\\\.|[^"\\\\\\r\\n]){8,4096})(?=")`, "gi"),
             validator: (val) => isValidSecretValue(val),
         });
         out.push({
@@ -464,7 +583,7 @@ function buildPatterns(p) {
             requiresRegex: SECRET_HINT_RE,
             prefixGroup: 1,
             valueGroup: 2,
-            regex: new RegExp(`(${SECRET_KEY_SRC}\\s*[:=]\\s*')((?:\\\\.|[^'\\\\\\r\\n]){8,4096})(?=')`, "gi"),
+            regex: new RegExp(`(${SECRET_KEY_SRC}[ \\t]*[:=](?!=)[ \\t]*')((?:\\\\.|[^'\\\\\\r\\n]){8,4096})(?=')`, "gi"),
             validator: (val) => isValidSecretValue(val),
         });
         out.push({
@@ -473,31 +592,48 @@ function buildPatterns(p) {
             requiresRegex: SECRET_HINT_RE,
             prefixGroup: 1,
             valueGroup: 2,
-            regex: new RegExp(`(${SECRET_KEY_SRC}\\s*[:=]\\s*\\x60)((?:\\\\.|\\$(?!\\x7b)|[^\\x60\\\\$\\r\\n]){8,4096})(?=\\x60)`, "gi"),
+            regex: new RegExp(`(${SECRET_KEY_SRC}[ \\t]*[:=](?!=)[ \\t]*\\x60)((?:\\\\.|\\$(?!\\x7b)|[^\\x60\\\\$\\r\\n]){8,4096})(?=\\x60)`, "gi"),
             validator: (val) => isValidSecretValue(val),
+        });
+        const validateUnquotedSecret = (val, isColon, m, fullText) => {
+            if (!isValidSecretValue(val))
+                return false;
+            if (/^(?:process\.env|os\.environ|import\.meta\.env)(?:[.[]|$)/.test(val))
+                return false;
+            if (val.endsWith("("))
+                return false;
+            if (/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\(/.test(val))
+                return false;
+            if (isColon && typeof fullText === "string" && /^[A-Za-z]+$/.test(val)) {
+                const after = fullText.slice(m.index + m[0].length);
+                if (/^[ \t]+[A-Za-z]/.test(after) && !/^[ \t]+[A-Za-z0-9_-]+[ \t]*[:=]/.test(after))
+                    return false;
+            }
+            return true;
+        };
+        out.push({
+            kind: "apiKey",
+            requiresChar: ":",
+            requiresRegex: SECRET_HINT_RE,
+            prefixGroup: 1,
+            valueGroup: 2,
+            regex: new RegExp(`(${SECRET_KEY_SRC}[ \\t]*:[ \\t]*)(?!["'\\x60])([^\\s"'\\x60,;)\\x7d\\]]{8,4096})`, "gi"),
+            validator: (val, m, fullText) => validateUnquotedSecret(val, true, m, fullText),
         });
         out.push({
             kind: "apiKey",
-            requiresAnyChar: [":", "="],
+            requiresChar: "=",
             requiresRegex: SECRET_HINT_RE,
             prefixGroup: 1,
-            valueGroup: 3,
-            regex: new RegExp(`(${SECRET_KEY_SRC}\\s*([:=])\\s*)(?!["'\\x60])([^\\s"'\\x60,;&)\\x7d\\]]{8,4096})`, "gi"),
+            valueGroup: 2,
+            regex: new RegExp(`(${SECRET_KEY_SRC}[ \\t]*=(?!=)[ \\t]*)(?!["'\\x60])((?:[^\\s"'\\x60,;&)\\x7d\\]]|&(?![A-Za-z_][A-Za-z0-9_.-]{0,63}=)){8,4096})`, "gi"),
             validator: (val, m, fullText) => {
-                if (!isValidSecretValue(val))
-                    return false;
-                if (/^(?:process\.env|os\.environ|import\.meta\.env)(?:[.[]|$)/.test(val))
-                    return false;
-                if (val.endsWith("("))
-                    return false;
-                if (/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\(/.test(val))
-                    return false;
-                if (m && m[2] === ":" && typeof fullText === "string" && /^[A-Za-z]+$/.test(val)) {
-                    const after = fullText.slice(m.index + m[0].length);
-                    if (/^[ \t]+[A-Za-z]/.test(after) && !/^[ \t]+[A-Za-z0-9_-]+\s*[:=]/.test(after))
+                if (m && typeof fullText === "string" && m.index > 0) {
+                    const prev = fullText[m.index - 1];
+                    if ((prev === "?" || prev === "&") && val.includes("&"))
                         return false;
                 }
-                return true;
+                return validateUnquotedSecret(val, false, m, fullText);
             },
         });
     }
@@ -532,7 +668,7 @@ function buildPatterns(p) {
             rewindOnReject: true,
             // Balanced parentheses, optional trunk (0), and strict boundary rules
             // avoid swallowing adjacent words/numbers or matching GPS coordinates.
-            regex: /(?<![A-Za-z0-9_.\-\u2013+])(?:\+[\u200E\u200F]?\d{9,15}|(?:\+[\u200E\u200F]?\d{1,3}|00[1-9]\d{0,2})(?:[ \u00A0.\-\u2013]?\(0\))?(?:(?:[ \u00A0.\-\u2013]?\(\d{1,4}\)|(?:[ \u00A0.\-\u2013]|(?<=\)))\d{1,4})(?:[ \u00A0.\-\u2013]\d{2}){3,5}|(?:[ \u00A0.\-\u2013]?\(\d{1,4}\)|(?:[ \u00A0.\-\u2013]|(?<=\)))\d{1,4})(?:[ \u00A0.\-\u2013]|(?<=\)))\d{2,5}(?:(?:[ \u00A0.\-\u2013]\d{2,3}){2}|[ \u00A0.\-\u2013]\d{3,4})|(?:[ \u00A0.\-\u2013]?\(\d{2,5}\)|(?:[ \u00A0.\-\u2013]|(?<=\)))\d{2,5})(?:[ \u00A0.\-\u2013]|(?<=\)))\d{4,8})|(?:1[ \u00A0.\-\u2013])?\(\d{2,4}\)[ \u00A0.\-\u2013]?\d{3,4}[ \u00A0.\-\u2013]\d{3,5}|(?:1[-\u2013.])?\d{2,4}([-\u2013.])\d{3,4}\1\d{3,5}|0\d{3,4}[-\u2013]\d{5,6}|(?<!\d{4}[ \u00A0])0\d{1,4}([ \u00A0])\d{3,4}\2\d{3,4}(?![ \u00A0]\d{4,})|(?<!\d{4}[ \u00A0])0\d{3,4}[ \u00A0]\d{5,6}(?![ \u00A0]\d{4,})|(?<!\d{4}[ \u00A0])[2-9]\d{2}([ \u00A0])[2-9]\d{2}\3\d{4}(?![ \u00A0]\d{4,})|\d{9,12})(?![A-Za-z0-9_]|[.\-\u2013][A-Za-z0-9_])/g,
+            regex: /(?<![A-Za-z0-9_.\-\u2013+])(?:\+[\u200E\u200F]?\d{9,15}|(?:\+[\u200E\u200F]?\d{1,3}|00[1-9]\d{0,2})(?:[ \u00A0.\-\u2013/]?\(0\))?(?:(?:[ \u00A0.\-\u2013/]?\(\d{1,4}\)|(?:[ \u00A0.\-\u2013/]|(?<=\)))\d{1,4})(?:[ \u00A0.\-\u2013/]\d{2}){3,5}|(?:[ \u00A0.\-\u2013/]?\(\d{1,4}\)|(?:[ \u00A0.\-\u2013/]|(?<=\)))\d{1,4})(?:[ \u00A0.\-\u2013/]|(?<=\)))\d{2,5}(?:(?:[ \u00A0.\-\u2013/]\d{2,3}){2}|[ \u00A0.\-\u2013/]\d{3,6})|(?:[ \u00A0.\-\u2013/]?\(\d{2,5}\)|(?:[ \u00A0.\-\u2013/]|(?<=\)))\d{2,5})(?:[ \u00A0.\-\u2013/]|(?<=\)))\d{4,8}|[ \u00A0.\-\u2013/]\d{7,12})|(?:1[ \u00A0.\-\u2013])?\(\d{2,4}\)[ \u00A0.\-\u2013]?\d{3,4}[ \u00A0.\-\u2013]\d{3,5}|(?:1[-\u2013.])?\d{2,4}([-\u2013.])\d{3,4}\1\d{3,5}|0\d{3,4}[-\u2013]\d{5,6}|(?<!\d{4}[ \u00A0])0\d{1,4}([ \u00A0])\d{3,4}\2\d{3,4}(?![ \u00A0]\d{4,})|(?<!\d{4}[ \u00A0])0\d{3,4}[ \u00A0]\d{5,6}(?![ \u00A0]\d{4,})|(?<!\d{4}[ \u00A0])[2-9]\d{2}([ \u00A0])[2-9]\d{2}\3\d{4}(?![ \u00A0]\d{4,})|\d{9,12})(?![A-Za-z0-9_]|[.\-\u2013][A-Za-z0-9_])/g,
             validator: (s) => {
                 const trimmed = s.trim();
                 if (/^\d{5}-\d{4}$/.test(trimmed))
@@ -541,7 +677,7 @@ function buildPatterns(p) {
                     return false;
                 if ((trimmed.match(/\./g) || []).length === 1)
                     return false; // single-dot decimal / GPS coordinate
-                const is00Intl = /^00[1-9]/.test(trimmed) && /[ \u00A0.\-\u2013]/.test(trimmed);
+                const is00Intl = /^00[1-9]/.test(trimmed) && /[ \u00A0.\-\u2013/]/.test(trimmed);
                 const d = s.replace(/\D/g, "");
                 if (d.length < 9 || d.length > 15)
                     return false; // E.164 caps at 15 digits
@@ -550,10 +686,12 @@ function buildPatterns(p) {
                 // >12 digits is card territory unless explicitly +-prefixed
                 if (d.length > 12 && !s.trim().startsWith("+") && !is00Intl)
                     return false;
-                const groups = trimmed.split(/[ \u00A0.\-\u2013]+/).filter(Boolean);
+                const groups = trimmed.split(/[ \u00A0.\-\u2013/]+/).filter(Boolean);
                 if (groups.length >= 3 && groups.every((g) => /^\d{4}$/.test(g) && Number(g) >= 1900 && Number(g) <= 2099))
                     return false;
                 if (/^\d{9,12}$/.test(trimmed) && !trimmed.startsWith("0")) {
+                    if (trimmed.length === 12)
+                        return false; // bare 12-digit non-0-leading IDs (e.g. tracking/order IDs)
                     if (/^1[5-9]\d{8}$/.test(trimmed))
                         return false; // Unix epoch seconds
                     if (/^[1-9]\d*0{6,}$/.test(trimmed))
@@ -574,7 +712,7 @@ function buildPatterns(p) {
     if (pat.ip) {
         out.push({
             kind: "ip",
-            regex: /(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.])/g,
+            regex: /(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_])(?!\.[A-Za-z0-9_])/g,
             validator: ipv4Valid,
         });
         out.push({
@@ -584,23 +722,39 @@ function buildPatterns(p) {
         });
     }
     if (pat.card) {
+        const cardGuard = (s) => {
+            if (/^1[5-9]\d{11}$/.test(s))
+                return false; // Unix ms timestamps
+            const parts = s.split(/[ \u00A0\-\u2013]/);
+            if (parts.length === 4 && parts.every((g) => g.length === 4)) {
+                const nums = parts.map(Number);
+                if (nums.every((n) => n >= 1900 && n <= 2099))
+                    return false;
+                const d1 = nums[1] - nums[0];
+                if (Math.abs(d1) === 1 && nums[2] - nums[1] === d1 && nums[3] - nums[2] === d1)
+                    return false;
+            }
+            return luhnValid(s);
+        };
         out.push({
             kind: "card",
             rewindOnReject: true,
-            regex: /(?<![A-Za-z0-9_.+\-\u2013])(?:\d{13,19}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|\d{4}([-\u2013])\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3}(?!\/\d))?(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|(?<!\d{4}[ \u00A0])\d{4}([ \u00A0])\d{4}\2\d{4}\2\d{4}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[ \u00A0]\d{4,}|[-\u2013][A-Za-z0-9_])|\d{4}([ \u00A0\-\u2013])\d{6}\3\d{4,5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{5,}))/g,
+            regex: /(?<![A-Za-z0-9_.+\-\u2013])(?:\d{13,19}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|\d{4}([-\u2013])\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3}(?!\/\d))?(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|(?<!\d{4}[ \u00A0])\d{4}([ \u00A0])\d{4}\2\d{4}\2\d{4}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[ \u00A0]\d{4,}|[-\u2013][A-Za-z0-9_])|\d{4}([ \u00A0\-\u2013])\d{6}\3\d{4,5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{5,})|(?<!\d{4}[ \u00A0])4\d{3}([ \u00A0\-\u2013])\d{4}\4\d{5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{4,}))/g,
+            validator: cardGuard,
+        });
+        out.push({
+            kind: "card",
+            rewindOnReject: true,
+            regex: /(?<![A-Za-z0-9_.+\-\u2013])(?<!\d{4}[ \u00A0])\d{4}([ \u00A0])\d{4}\1\d{4}\1\d{4}\1\d{3}(?!\/\d)(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[ \u00A0]\d{4,}|[-\u2013][A-Za-z0-9_])/g,
             validator: (s) => {
-                if (/^1[5-9]\d{11}$/.test(s))
-                    return false; // Unix ms timestamps
-                const parts = s.split(/[ \u00A0\-\u2013]/);
-                if (parts.length === 4 && parts.every((g) => g.length === 4)) {
-                    const nums = parts.map(Number);
-                    if (nums.every((n) => n >= 1900 && n <= 2099))
-                        return false;
-                    const d1 = nums[1] - nums[0];
-                    if (Math.abs(d1) <= 1 && nums[2] - nums[1] === d1 && nums[3] - nums[2] === d1)
-                        return false;
-                }
-                return luhnValid(s);
+                if (!luhnValid(s))
+                    return false;
+                // Avoid absorbing a trailing 3-digit CVV onto an already-valid 16-digit card
+                // unless UnionPay 62xx 19-digit BIN.
+                const head16 = s.slice(0, s.length - 4);
+                if (luhnValid(head16) && !s.startsWith("62"))
+                    return false;
+                return true;
             },
         });
     }
@@ -610,15 +764,15 @@ function buildPatterns(p) {
     for (const entry of rawWords) {
         if (typeof entry !== "string")
             continue;
-        const trimmed = entry.trim();
+        const trimmed = entry.replace(/[\u200B-\u200F\u061C\u2066-\u2069\uFEFF]/g, "").trim();
         if (!trimmed || trimmed.length > MAX_CUSTOM_WORD_LEN * 2)
             continue;
-        const cpLen = [...trimmed].length;
+        const normalized = normalizeDigits(trimmed).normalize("NFC");
+        const cpLen = [...normalized].length;
         if (cpLen < 2 || cpLen > MAX_CUSTOM_WORD_LEN)
             continue;
-        if (!/[\p{L}\p{N}]/u.test(trimmed))
+        if (!/[\p{L}\p{N}]/u.test(normalized))
             continue;
-        const normalized = normalizeDigits(trimmed);
         const key = normalized.toLowerCase();
         if (seenWords.has(key))
             continue;
@@ -629,10 +783,24 @@ function buildPatterns(p) {
     }
     words.sort((a, b) => b.length - a.length);
     if (words.length) {
+        const BOUNDARY_CHAR_RE = /^[\p{L}\p{N}_]$/u;
+        const NO_SPACE_SCRIPT_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]$/u;
+        const compiled = words.map((w) => {
+            const cps = [...w];
+            const first = cps[0];
+            const last = cps[cps.length - 1];
+            const lead = BOUNDARY_CHAR_RE.test(first) && !NO_SPACE_SCRIPT_RE.test(first)
+                ? "(?<![\\p{L}\\p{N}_])"
+                : "";
+            const trail = BOUNDARY_CHAR_RE.test(last) && !NO_SPACE_SCRIPT_RE.test(last)
+                ? "(?![\\p{L}\\p{N}_])"
+                : "";
+            return `${lead}${escapeRe(w)}${trail}`;
+        });
         try {
             out.push({
                 kind: "custom",
-                regex: new RegExp(words.map(escapeRe).join("|"), "giu"),
+                regex: new RegExp(compiled.join("|"), "giu"),
             });
         }
         catch {
@@ -659,6 +827,8 @@ function fakeValue(kind, original) {
         const m = /^(sk-[A-Za-z0-9_-]{16,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=_-]{16,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9._-]{20,}|A[KS]IA[0-9A-Z]{16}|(?:xox[baprs]|xapp|xoxe)-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{36,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|shp(?:at|ca|pa)_[A-Za-z0-9]{20,}|ya29\.[0-9A-Za-z._-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})$/.exec(original);
         if (!m)
             return "••••••••••••";
+        if (original.startsWith("eyJ"))
+            return "eyJ" + original.slice(3).replace(/[^.]/g, "x");
         const pm = /^(sk-|sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rk_test_|whsec_|AIza|gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|xox[baprs]-|xapp-|xoxe-|npm_|pypi-|hf_|SG\.|shpat_|shpca_|shppa_|ya29\.|eyJ)/.exec(original);
         return pm
             ? pm[1] + "x".repeat(Math.max(0, original.length - pm[1].length))
@@ -739,7 +909,14 @@ const originalMaskText = new WeakMap();
 const maskGroups = new WeakMap(); // span -> span[] for split-element matches
 const revealedMeta = new WeakMap(); // el -> { modeClass, fakeText, ... }
 const ownedMaskSpans = new Set();
+const ownedSplitSpans = new Set();
+const collapsedMaskSpans = new WeakSet();
+const spanHitCountMap = new WeakMap();
 const ownedReadonlyInputs = new Set();
+const ownedAttrEls = new Set();
+const originalAttrValues = new WeakMap(); // el -> Map<attrName, originalValue>
+const expectedAttrValues = new WeakMap(); // el -> Map<attrName, redactedValue>
+const revealedAttrEls = new WeakSet();
 const ownedClickBlurEls = new Set();
 const ownedManualBlurEls = new Set();
 const revealedMaskEls = new WeakSet();
@@ -747,6 +924,7 @@ const spanKindMap = new WeakMap();
 const spanModeMap = new WeakMap();
 const expectedMaskText = new WeakMap();
 const expectedMaskCanvas = new WeakMap();
+const activePixelateSpans = new Set();
 const savedInlineStyles = new WeakMap();
 const inlineHardenedEls = new WeakSet();
 function isOwnedAutoMask(el) {
@@ -778,6 +956,8 @@ function pruneDisconnectedOwned() {
     for (const el of Array.from(ownedMaskSpans)) {
         if (!el.isConnected) {
             ownedMaskSpans.delete(el);
+            ownedSplitSpans.delete(el);
+            activePixelateSpans.delete(el);
             originalMaskText.delete(el);
             maskGroups.delete(el);
             revealedMeta.delete(el);
@@ -785,6 +965,7 @@ function pruneDisconnectedOwned() {
             expectedMaskCanvas.delete(el);
             spanKindMap.delete(el);
             spanModeMap.delete(el);
+            spanHitCountMap.delete(el);
             pruned = true;
         }
     }
@@ -795,6 +976,14 @@ function pruneDisconnectedOwned() {
             spanModeMap.delete(el);
             revealedMeta.delete(el);
             savedInlineStyles.delete(el);
+            pruned = true;
+        }
+    }
+    for (const el of Array.from(ownedAttrEls)) {
+        if (!el.isConnected) {
+            ownedAttrEls.delete(el);
+            originalAttrValues.delete(el);
+            expectedAttrValues.delete(el);
             pruned = true;
         }
     }
@@ -958,6 +1147,9 @@ function injectStyles(root = document) {
         target.appendChild(style);
     });
 }
+const MAX_PIXELATE_CANVASES = 300;
+const PIXELATE_FRAME_BUDGET_MS = 10;
+const MAX_INDIVIDUAL_SPANS_PER_NODE = 250;
 let sharedMeasureCanvas = null;
 let sharedMeasureCtx = null;
 let lastMeasureFont = "";
@@ -965,9 +1157,22 @@ let sharedCrushCanvas = null;
 let sharedCrushCtx = null;
 let deferredPixelateQueue = null;
 let rafPixelateQueue = [];
+let rafPixelateOffset = 0;
 let rafPixelateId = null;
+function shrinkScratchCanvases() {
+    if (sharedCrushCanvas) {
+        sharedCrushCanvas.width = 1;
+        sharedCrushCanvas.height = 1;
+    }
+    if (sharedMeasureCanvas) {
+        sharedMeasureCanvas.width = 1;
+        sharedMeasureCanvas.height = 1;
+        lastMeasureFont = "";
+    }
+}
 function cancelRafPixelate() {
     rafPixelateQueue = [];
+    rafPixelateOffset = 0;
     if (rafPixelateId !== null) {
         if (typeof cancelAnimationFrame === "function")
             cancelAnimationFrame(rafPixelateId);
@@ -975,6 +1180,7 @@ function cancelRafPixelate() {
             clearTimeout(rafPixelateId);
         rafPixelateId = null;
     }
+    shrinkScratchCanvases();
 }
 function scheduleRafPixelate(items) {
     if (!items || !items.length)
@@ -983,25 +1189,63 @@ function scheduleRafPixelate(items) {
         rafPixelateQueue.push(item);
     if (rafPixelateId !== null)
         return;
+    const scheduleNext = (fn) => {
+        if (typeof requestAnimationFrame === "function")
+            rafPixelateId = requestAnimationFrame(fn);
+        else
+            rafPixelateId = setTimeout(fn, 16);
+    };
     const run = () => {
         rafPixelateId = null;
         if (!isExtensionContextValid()) {
             teardownInvalidatedContext();
             return;
         }
-        const batch = rafPixelateQueue;
-        rafPixelateQueue = [];
-        if (!batch.length || !autoEnabled || currentMode !== "pixelate")
+        if (rafPixelateOffset >= rafPixelateQueue.length || !autoEnabled || currentMode !== "pixelate") {
+            rafPixelateQueue = [];
+            rafPixelateOffset = 0;
+            shrinkScratchCanvases();
             return;
-        flushDeferredPixelate(batch);
+        }
+        const deadline = nowMs() + PIXELATE_FRAME_BUDGET_MS;
+        const styleCache = new Map();
+        while (rafPixelateOffset < rafPixelateQueue.length) {
+            const chunkEnd = Math.min(rafPixelateQueue.length, rafPixelateOffset + 16);
+            for (let i = rafPixelateOffset; i < chunkEnd; i++) {
+                const item = rafPixelateQueue[i];
+                if (!item.span.isConnected || !ownedMaskSpans.has(item.span) || revealedMaskEls.has(item.span))
+                    continue;
+                const parent = item.span.parentElement;
+                if (!styleCache.has(parent)) {
+                    try {
+                        styleCache.set(parent, readPixelateStyle(parent));
+                    }
+                    catch {
+                        styleCache.set(parent, null);
+                    }
+                }
+            }
+            for (let i = rafPixelateOffset; i < chunkEnd; i++) {
+                const item = rafPixelateQueue[i];
+                if (!item.span.isConnected || !ownedMaskSpans.has(item.span) || revealedMaskEls.has(item.span))
+                    continue;
+                pixelateSpan(item.span, item.text, styleCache.get(item.span.parentElement));
+            }
+            rafPixelateOffset = chunkEnd;
+            if (rafPixelateOffset < rafPixelateQueue.length && nowMs() >= deadline)
+                break;
+        }
         takeObserverRecords();
+        if (rafPixelateOffset < rafPixelateQueue.length) {
+            scheduleNext(run);
+        }
+        else {
+            rafPixelateQueue = [];
+            rafPixelateOffset = 0;
+            shrinkScratchCanvases();
+        }
     };
-    if (typeof requestAnimationFrame === "function") {
-        rafPixelateId = requestAnimationFrame(run);
-    }
-    else {
-        rafPixelateId = setTimeout(run, 16);
-    }
+    scheduleNext(run);
 }
 function getMeasureCtx() {
     if (!sharedMeasureCtx) {
@@ -1065,6 +1309,7 @@ function pixelateSpan(span, text, precomputedStyle) {
     // environments). Never leave a pixelate span without its canvas or with
     // cleartext: fail closed to redacted solid text instead.
     const failClosed = () => {
+        activePixelateSpans.delete(span);
         const redacted = solidMaskText(text);
         withInternalMutation(() => {
             span.textContent = redacted;
@@ -1077,6 +1322,16 @@ function pixelateSpan(span, text, precomputedStyle) {
     };
     if (/[\r\n]/.test(text) || precomputedStyle === null)
         return failClosed();
+    if (!activePixelateSpans.has(span)) {
+        if (activePixelateSpans.size >= MAX_PIXELATE_CANVASES) {
+            for (const s of Array.from(activePixelateSpans)) {
+                if (!s.isConnected || !ownedMaskSpans.has(s))
+                    activePixelateSpans.delete(s);
+            }
+        }
+        if (activePixelateSpans.size >= MAX_PIXELATE_CANVASES)
+            return failClosed();
+    }
     try {
         const st = precomputedStyle || readPixelateStyle(span.parentElement);
         const meas = getMeasureCtx();
@@ -1127,6 +1382,7 @@ function pixelateSpan(span, text, precomputedStyle) {
             span.textContent = "";
             span.appendChild(c);
         });
+        activePixelateSpans.add(span);
         spanModeMap.set(span, "pixelate");
         expectedMaskCanvas.set(span, c);
         expectedMaskText.delete(span);
@@ -1159,6 +1415,7 @@ function flushDeferredPixelate(queue) {
             continue;
         pixelateSpan(item.span, item.text, styleCache.get(item.span.parentElement));
     }
+    shrinkScratchCanvases();
 }
 function maskNode(node, start, end, kind, mode, opts = {}) {
     const safeMode = hasOwn(modeClasses, mode) ? mode : "solid";
@@ -1277,26 +1534,328 @@ function isSkippedAncestor(el) {
     }
     return false;
 }
-function collectShadowRoots(root, out, newlyFound = null) {
+const SENSITIVE_TEXT_ATTRS = ["title", "alt", "placeholder", "aria-label"];
+const SENSITIVE_ATTR_SET = new Set(["title", "alt", "placeholder", "aria-label", "href"]);
+const NON_INLINE_CONTAINER_DISPLAYS = new Set(["flex", "inline-flex", "grid", "inline-grid"]);
+const SEPARATE_CHILD_DISPLAYS = new Set([
+    "inline-block", "table-cell", "flex", "inline-flex", "grid", "inline-grid",
+    "block", "list-item", "table-row", "table",
+]);
+const CONNECTOR_END_RE = /[@._\-+:/]$/;
+function hasCustomStyles(rootNode) {
+    if (!rootNode)
+        return false;
+    if (rootNode instanceof ShadowRoot) {
+        const ownSheet = shadowStyleEls.get(rootNode)?.sheet;
+        const sheetCount = rootNode.styleSheets ? rootNode.styleSheets.length : 0;
+        if (sheetCount > (ownSheet ? 1 : 0))
+            return true;
+        return Boolean(rootNode.adoptedStyleSheets && rootNode.adoptedStyleSheets.length > 0);
+    }
+    const doc = rootNode.nodeType === 9 ? rootNode : rootNode.ownerDocument;
+    if (!doc)
+        return false;
+    const ownSheet = leakveilStyleEl?.sheet;
+    const sheetCount = doc.styleSheets ? doc.styleSheets.length : 0;
+    if (sheetCount > (ownSheet ? 1 : 0))
+        return true;
+    return Boolean(doc.adoptedStyleSheets && doc.adoptedStyleSheets.length > 0);
+}
+function getDisplaySafe(el, useComputed = true) {
+    try {
+        const inlineDisp = el.style?.display;
+        if (inlineDisp)
+            return inlineDisp;
+        if (!useComputed)
+            return "";
+        return (typeof getComputedStyle === "function" ? getComputedStyle(el)?.display : "") || "";
+    }
+    catch {
+        return "";
+    }
+}
+function isSkippedForAttrs(el) {
+    if (!el || el.nodeType !== 1)
+        return true;
+    if (el === panicOverlayEl || el === leakveilStyleEl || injectedShadowStyles.has(el) ||
+        ownedMaskSpans.has(el) || ownedClickBlurEls.has(el) || ownedManualBlurEls.has(el) ||
+        el.isContentEditable) {
+        return true;
+    }
+    const tag = upperTag(el);
+    if (SKIP_TAGS.has(tag) && tag !== "INPUT" && tag !== "TEXTAREA")
+        return true;
+    const anc = parentComposed(el);
+    return anc ? isSkippedAncestor(anc) : false;
+}
+function redactAttrText(rawVal) {
+    const clean = findHits(rawVal);
+    if (!clean.length)
+        return null;
+    const parts = [];
+    let cursor = 0;
+    for (const h of clean) {
+        if (h.s > cursor)
+            parts.push(rawVal.slice(cursor, h.s));
+        const matched = rawVal.slice(h.s, h.e);
+        parts.push(currentMode === "fake" ? fakeValue(h.kind, matched) : solidMaskText(matched));
+        cursor = h.e;
+    }
+    if (cursor < rawVal.length)
+        parts.push(rawVal.slice(cursor));
+    return parts.join("");
+}
+function deleteSavedAttr(el, attr) {
+    const origMap = originalAttrValues.get(el);
+    if (origMap) {
+        origMap.delete(attr);
+        if (origMap.size === 0) {
+            originalAttrValues.delete(el);
+            ownedAttrEls.delete(el);
+        }
+    }
+    const expMap = expectedAttrValues.get(el);
+    if (expMap) {
+        expMap.delete(attr);
+        if (expMap.size === 0)
+            expectedAttrValues.delete(el);
+    }
+}
+function setSavedAttr(el, attr, origVal, redactedVal) {
+    let origMap = originalAttrValues.get(el);
+    if (!origMap) {
+        origMap = new Map();
+        originalAttrValues.set(el, origMap);
+    }
+    let expMap = expectedAttrValues.get(el);
+    if (!expMap) {
+        expMap = new Map();
+        expectedAttrValues.set(el, expMap);
+    }
+    origMap.set(attr, origVal);
+    expMap.set(attr, redactedVal);
+    ownedAttrEls.add(el);
+    withInternalMutation(() => {
+        el.setAttribute(attr, redactedVal);
+    });
+}
+function extractMailtoTarget(href) {
+    const trimmed = String(href || "").trim();
+    if (!/^mailto:/i.test(trimmed))
+        return "";
+    const rawAddr = trimmed.slice(7).split(/[?#]/, 1)[0];
+    try {
+        return decodeURIComponent(rawAddr);
+    }
+    catch {
+        return rawAddr;
+    }
+}
+function scanElementAttributes(el) {
+    if (!autoEnabled || patterns.length === 0 || !el || el.nodeType !== 1 || !el.isConnected)
+        return 0;
+    if (!el.hasAttributes?.() || revealedAttrEls.has(el) || revealedMaskEls.has(el) || isSkippedForAttrs(el))
+        return 0;
+    let changed = 0;
+    for (const attr of SENSITIVE_TEXT_ATTRS) {
+        const cur = el.getAttribute(attr);
+        if (cur == null || !cur.trim()) {
+            deleteSavedAttr(el, attr);
+            continue;
+        }
+        if (expectedAttrValues.get(el)?.get(attr) === cur)
+            continue;
+        const redacted = redactAttrText(cur);
+        if (redacted !== null && redacted !== cur) {
+            setSavedAttr(el, attr, cur, redacted);
+            changed++;
+        }
+        else {
+            deleteSavedAttr(el, attr);
+        }
+    }
+    if (upperTag(el) === "A" && patterns.some((p) => p.kind === "email")) {
+        const curHref = el.getAttribute("href");
+        if (curHref == null || !curHref.trim()) {
+            deleteSavedAttr(el, "href");
+        }
+        else if (expectedAttrValues.get(el)?.get("href") !== curHref) {
+            const addr = extractMailtoTarget(curHref);
+            if (addr && findHits(addr).some((h) => h.kind === "email")) {
+                setSavedAttr(el, "href", curHref, "mailto:redacted@invalid");
+                changed++;
+            }
+            else {
+                deleteSavedAttr(el, "href");
+            }
+        }
+    }
+    return changed;
+}
+function temporarilyRestoreAttrs(el) {
+    if (!el || !ownedAttrEls.has(el))
+        return false;
+    const origMap = originalAttrValues.get(el);
+    if (!origMap || origMap.size === 0)
+        return false;
+    const expMap = expectedAttrValues.get(el);
+    revealedAttrEls.add(el);
+    withInternalMutation(() => {
+        for (const [attr, origVal] of origMap.entries()) {
+            if (!expMap || el.getAttribute(attr) === expMap.get(attr)) {
+                el.setAttribute(attr, origVal);
+            }
+        }
+    });
+    return true;
+}
+function reapplyRedactedAttrs(el) {
+    revealedAttrEls.delete(el);
+    if (!el || !el.isConnected || !ownedAttrEls.has(el))
+        return false;
+    const origMap = originalAttrValues.get(el);
+    const expMap = expectedAttrValues.get(el);
+    if (!origMap || origMap.size === 0) {
+        ownedAttrEls.delete(el);
+        return false;
+    }
+    const emailOn = patterns.some((p) => p.kind === "email");
+    for (const [attr, origVal] of Array.from(origMap.entries())) {
+        let nextRedacted = null;
+        if (attr === "href") {
+            const addr = extractMailtoTarget(origVal);
+            if (emailOn && addr && findHits(addr).some((h) => h.kind === "email"))
+                nextRedacted = "mailto:redacted@invalid";
+        }
+        else {
+            nextRedacted = redactAttrText(origVal);
+        }
+        if (nextRedacted !== null && nextRedacted !== origVal) {
+            if (expMap)
+                expMap.set(attr, nextRedacted);
+            withInternalMutation(() => {
+                el.setAttribute(attr, nextRedacted);
+            });
+        }
+        else {
+            deleteSavedAttr(el, attr);
+        }
+    }
+    return true;
+}
+function restoreAttributesIn(root, { keepRevealed = false } = {}) {
+    const emailOn = patterns.some((p) => p.kind === "email");
+    for (const el of Array.from(ownedAttrEls)) {
+        if (!isElementInRoot(el, root))
+            continue;
+        const origMap = originalAttrValues.get(el);
+        const expMap = expectedAttrValues.get(el);
+        if (keepRevealed && (revealedAttrEls.has(el) || revealedMaskEls.has(el)) && origMap) {
+            let stillMatches = false;
+            for (const [attr, origVal] of origMap.entries()) {
+                if (attr === "href") {
+                    const addr = extractMailtoTarget(origVal);
+                    if (emailOn && addr && findHits(addr).some((h) => h.kind === "email")) {
+                        stillMatches = true;
+                        break;
+                    }
+                }
+                else if (findHits(origVal).length > 0) {
+                    stillMatches = true;
+                    break;
+                }
+            }
+            if (stillMatches)
+                continue;
+        }
+        if (origMap) {
+            withInternalMutation(() => {
+                for (const [attr, origVal] of origMap.entries()) {
+                    if (!expMap || el.getAttribute(attr) === expMap.get(attr)) {
+                        el.setAttribute(attr, origVal);
+                    }
+                }
+            });
+        }
+        ownedAttrEls.delete(el);
+        originalAttrValues.delete(el);
+        expectedAttrValues.delete(el);
+        revealedAttrEls.delete(el);
+    }
+}
+function buildCollapsedMaskPayload(text, mode) {
+    const clean = findHits(text);
+    const effectiveMode = mode === "fake" ? "fake" : (mode === "blur" ? "blur" : "solid");
+    if (!clean.length) {
+        return {
+            effectiveMode,
+            redactedFull: effectiveMode === "blur" ? blurMaskText(text) : solidMaskText(text),
+            hitCount: 1,
+            firstKind: "custom",
+        };
+    }
+    const parts = [];
+    let cursor = 0;
+    for (const h of clean) {
+        if (h.s > cursor)
+            parts.push(text.slice(cursor, h.s));
+        const matched = text.slice(h.s, h.e);
+        if (effectiveMode === "fake")
+            parts.push(fakeValue(h.kind, matched));
+        else if (effectiveMode === "blur")
+            parts.push(blurMaskText(matched));
+        else
+            parts.push(solidMaskText(matched));
+        cursor = h.e;
+    }
+    if (cursor < text.length)
+        parts.push(text.slice(cursor));
+    return {
+        effectiveMode,
+        redactedFull: parts.join(""),
+        hitCount: clean.length,
+        firstKind: clean[0].kind,
+    };
+}
+function discoverShadowRootsIn(root, { deadline = Infinity, out = null } = {}) {
+    if (!root || !isExtensionContextValid())
+        return [];
     const doc = root instanceof Document ? root : root.ownerDocument;
     if (!doc)
-        return;
-    const visit = (sr) => {
-        const isNew = !observedRoots.has(sr);
-        injectStyles(sr);
-        attachObserver(sr);
-        out.push(sr);
-        if (isNew && newlyFound)
+        return [];
+    const newlyFound = [];
+    const queue = [root];
+    let steps = 0;
+    while (queue.length) {
+        const curRoot = queue.shift();
+        const visit = (sr) => {
+            const isNew = !observedRoots.has(sr);
+            injectStyles(sr);
+            attachObserver(sr);
+            if (out)
+                out.push(sr);
+            if (isNew)
+                newlyFound.push(sr);
+            queue.push(sr);
+        };
+        if (curRoot.nodeType === Node.ELEMENT_NODE && curRoot.shadowRoot)
+            visit(curRoot.shadowRoot);
+        const elWalker = doc.createTreeWalker(curRoot, NodeFilter.SHOW_ELEMENT);
+        let el;
+        while ((el = elWalker.nextNode())) {
+            if (el.shadowRoot)
+                visit(el.shadowRoot);
+            if (deadline !== Infinity && (++steps & 31) === 0 && nowMs() >= deadline)
+                return newlyFound;
+        }
+    }
+    return newlyFound;
+}
+function collectShadowRoots(root, out, newlyFound = null) {
+    const found = discoverShadowRootsIn(root, { out });
+    if (newlyFound) {
+        for (const sr of found)
             newlyFound.push(sr);
-        collectShadowRoots(sr, out, newlyFound);
-    };
-    if (root.nodeType === Node.ELEMENT_NODE && root.shadowRoot)
-        visit(root.shadowRoot);
-    const elWalker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    let el;
-    while ((el = elWalker.nextNode())) {
-        if (el.shadowRoot)
-            visit(el.shadowRoot);
     }
 }
 function textNodesIn(root, out) {
@@ -1327,7 +1886,8 @@ function textNodesIn(root, out) {
 }
 function findHits(text) {
     const KIND_PRIORITY = { apiKey: 6, card: 5, email: 4, phone: 3, ip: 2, custom: 1 };
-    const scanText = normalizeDigits(text);
+    const prep = prepareScanText(text);
+    const scanText = prep.text;
     const hits = [];
     for (const p of patterns) {
         try {
@@ -1347,9 +1907,8 @@ function findHits(text) {
             }
             p.regex.lastIndex = 0;
             let m;
-            let validHits = 0;
             let zeroWidthGuard = 0;
-            while ((m = p.regex.exec(scanText)) && validHits < 10000) {
+            while ((m = p.regex.exec(scanText))) {
                 if (!m[0]) {
                     if (++zeroWidthGuard > 100)
                         break;
@@ -1372,7 +1931,6 @@ function findHits(text) {
                 const me = hasValueGroup ? m.index + m[0].length : end;
                 if (!p.validator || p.validator(val, m, scanText)) {
                     hits.push({ s: start, e: end, ms, me, kind: p.kind });
-                    validHits++;
                 }
                 else if (p.rewindOnReject) {
                     let next = m.index + 1;
@@ -1394,32 +1952,51 @@ function findHits(text) {
     if (!hits.length)
         return hits;
     const prio = (k) => KIND_PRIORITY[k] || 0;
-    hits.sort((a, b) => a.s - b.s || b.e - a.e || prio(b.kind) - prio(a.kind));
-    // merge overlapping intervals (preserving full bounds and highest priority kind)
-    const clean = [];
-    let lastEnd = -1;
-    for (const h of hits) {
-        if (h.s >= lastEnd) {
-            clean.push(h);
-            lastEnd = h.e;
-        }
-        else {
-            const last = clean[clean.length - 1];
-            if (h.e > lastEnd) {
-                last.e = h.e;
+    const mergeHits = (list) => {
+        list.sort((a, b) => a.s - b.s || b.e - a.e || prio(b.kind) - prio(a.kind));
+        const out = [];
+        let lastEnd = -1;
+        for (const h of list) {
+            if (h.s >= lastEnd) {
+                out.push(h);
                 lastEnd = h.e;
-                last.ms = Math.min(last.ms, h.ms);
-                last.me = Math.max(last.me, h.me);
-                if (prio(h.kind) > prio(last.kind))
-                    last.kind = h.kind;
             }
-            else if (h.s === last.s && h.e === last.e) {
-                last.ms = Math.min(last.ms, h.ms);
-                last.me = Math.max(last.me, h.me);
-                if (prio(h.kind) > prio(last.kind))
-                    last.kind = h.kind;
+            else {
+                const last = out[out.length - 1];
+                if (h.e > lastEnd) {
+                    last.e = h.e;
+                    lastEnd = h.e;
+                    last.ms = Math.min(last.ms, h.ms);
+                    last.me = Math.max(last.me, h.me);
+                    if (prio(h.kind) > prio(last.kind))
+                        last.kind = h.kind;
+                }
+                else if (h.s === last.s && h.e === last.e) {
+                    last.ms = Math.min(last.ms, h.ms);
+                    last.me = Math.max(last.me, h.me);
+                    if (prio(h.kind) > prio(last.kind))
+                        last.kind = h.kind;
+                }
             }
         }
+        return out;
+    };
+    let clean = mergeHits(hits);
+    if (prep.startMap && prep.endMap && prep.startMap.length > 0) {
+        const sMap = prep.startMap;
+        const eMap = prep.endMap;
+        const maxIdx = sMap.length - 1;
+        for (const h of clean) {
+            const rs = sMap[Math.min(h.s, maxIdx)];
+            const re = eMap[Math.min(Math.max(h.e - 1, h.s), maxIdx)];
+            const rms = sMap[Math.min(h.ms, maxIdx)];
+            const rme = eMap[Math.min(Math.max(h.me - 1, h.ms), maxIdx)];
+            h.s = rs;
+            h.e = re;
+            h.ms = Math.min(rms, rs);
+            h.me = Math.max(rme, re);
+        }
+        clean = mergeHits(clean);
     }
     return clean;
 }
@@ -1428,6 +2005,29 @@ function maskTextNodeMatches(node) {
     const clean = findHits(text);
     if (!clean.length || !node.isConnected)
         return 0;
+    if (clean.length > MAX_INDIVIDUAL_SPANS_PER_NODE) {
+        const { effectiveMode, redactedFull, hitCount, firstKind } = buildCollapsedMaskPayload(text, currentMode);
+        const span = document.createElement("span");
+        span.className = `${CLS_MASK} ${modeClasses[effectiveMode]}`;
+        span.textContent = redactedFull;
+        originalMaskText.set(span, text);
+        ownedMaskSpans.add(span);
+        collapsedMaskSpans.add(span);
+        spanKindMap.set(span, firstKind);
+        spanModeMap.set(span, effectiveMode);
+        spanHitCountMap.set(span, hitCount);
+        expectedMaskText.set(span, redactedFull);
+        try {
+            withInternalMutation(() => {
+                node.parentNode?.replaceChild(span, node);
+            });
+            return hitCount;
+        }
+        catch {
+            ownedMaskSpans.delete(span);
+            return 0;
+        }
+    }
     let count = 0;
     for (let i = clean.length - 1; i >= 0; i--) {
         try {
@@ -1441,6 +2041,10 @@ function maskTextNodeMatches(node) {
     return count;
 }
 function collectInlineRuns(container) {
+    if (!container || container.childNodes.length === 0 ||
+        (container.childNodes.length === 1 && container.firstChild.nodeType === Node.TEXT_NODE)) {
+        return [];
+    }
     const runs = [];
     let cur = [];
     const flush = () => {
@@ -1465,8 +2069,23 @@ function collectInlineRuns(container) {
             start = nl + 1;
         }
     };
+    const useComputed = hasCustomStyles(container.getRootNode?.() || container);
+    const displayCache = new Map();
+    const cachedDisplay = (el) => {
+        let d = displayCache.get(el);
+        if (d === undefined) {
+            d = getDisplaySafe(el, useComputed);
+            displayCache.set(el, d);
+        }
+        return d;
+    };
     const walk = (node) => {
+        const splitSiblings = node.nodeType === Node.ELEMENT_NODE &&
+            node.childElementCount > 1 &&
+            NON_INLINE_CONTAINER_DISPLAYS.has(cachedDisplay(node));
         for (const child of node.childNodes) {
+            if (splitSiblings)
+                flush();
             if (child.nodeType === Node.TEXT_NODE) {
                 pushTextSlices(child);
             }
@@ -1480,10 +2099,17 @@ function collectInlineRuns(container) {
                     !INLINE_PASSTHROUGH_TAGS.has(tag)) {
                     flush();
                 }
+                else if (SEPARATE_CHILD_DISPLAYS.has(cachedDisplay(child))) {
+                    flush();
+                    walk(child);
+                    flush();
+                }
                 else {
                     walk(child);
                 }
             }
+            if (splitSiblings)
+                flush();
         }
     };
     walk(container);
@@ -1543,10 +2169,13 @@ function stripAutoMaskFromElement(el, keepManualClick = true) {
     const hasManual = keepManualClick && (ownedManualBlurEls.has(el) || Boolean(meta?.hadManual));
     const hasClick = keepManualClick && (ownedClickBlurEls.has(el) || Boolean(meta?.hadClick));
     ownedMaskSpans.delete(el);
+    ownedSplitSpans.delete(el);
+    activePixelateSpans.delete(el);
     expectedMaskText.delete(el);
     expectedMaskCanvas.delete(el);
     spanKindMap.delete(el);
     spanModeMap.delete(el);
+    spanHitCountMap.delete(el);
     clearProtectedStyleProps(el, true);
     if (hasManual || hasClick) {
         const orig = originalMaskText.get(el);
@@ -1589,126 +2218,136 @@ function stripAutoMaskFromElement(el, keepManualClick = true) {
     }
 }
 function unwrapBrokenSplitGroups(container) {
+    if (ownedSplitSpans.size === 0)
+        return;
     const seenGroups = new Set();
-    for (const el of Array.from(ownedMaskSpans)) {
+    for (const el of Array.from(ownedSplitSpans)) {
         if (!isElementInRoot(el, container))
             continue;
         const grp = maskGroups.get(el);
-        if (!grp || seenGroups.has(grp))
+        if (!grp) {
+            ownedSplitSpans.delete(el);
+            continue;
+        }
+        if (seenGroups.has(grp))
             continue;
         seenGroups.add(grp);
         if (grp.every((m) => m.isConnected))
             continue;
         for (const m of grp) {
             maskGroups.delete(m);
+            ownedSplitSpans.delete(m);
             if (!m.isConnected || revealedMaskEls.has(m))
                 continue;
             stripAutoMaskFromElement(m, true);
         }
     }
 }
-function scanInlineGroups(root) {
-    const doc = root instanceof Document ? root : root.ownerDocument;
-    if (!doc)
+function scanInlineContainer(container) {
+    if (!container)
         return 0;
-    const containers = new Set();
-    if (root.nodeType === 11) {
-        containers.add(root);
+    const isShadow = container.nodeType === 11;
+    const connected = isShadow ? Boolean(container.host?.isConnected) : container.isConnected;
+    if (!connected)
+        return 0;
+    if (isShadow
+        ? (isSkippedAncestor(container.host) || closestOwnedComposed(container.host, isOwnedProtected))
+        : (isSkippedAncestor(container) || closestOwnedComposed(container, isOwnedProtected))) {
+        return 0;
     }
-    else if (root.nodeType === Node.ELEMENT_NODE) {
-        if (INLINE_GROUP_TAGS.has(upperTag(root))) {
-            containers.add(root);
-        }
-        else {
-            const anc = root.closest?.(INLINE_GROUP_SELECTOR);
-            if (anc)
-                containers.add(anc);
-            else if (root.parentNode?.nodeType === 11)
-                containers.add(root.parentNode);
-        }
-    }
-    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    let el;
-    while ((el = walker.nextNode())) {
-        if (INLINE_GROUP_TAGS.has(upperTag(el)))
-            containers.add(el);
-    }
+    unwrapBrokenSplitGroups(container);
+    const runs = collectInlineRuns(container);
+    if (!runs.length)
+        return 0;
     let count = 0;
-    for (const container of containers) {
-        const isShadow = container.nodeType === 11;
-        const connected = isShadow ? Boolean(container.host?.isConnected) : container.isConnected;
-        if (!connected)
-            continue;
-        if (isShadow
-            ? (isSkippedAncestor(container.host) || closestOwnedComposed(container.host, isOwnedProtected))
-            : (isSkippedAncestor(container) || closestOwnedComposed(container, isOwnedProtected))) {
-            continue;
+    for (let r = runs.length - 1; r >= 0; r--) {
+        const run = runs[r];
+        let offset = 0;
+        const segs = [];
+        let concat = "";
+        for (const entry of run) {
+            const fullVal = entry.node.nodeValue || "";
+            const sliceVal = fullVal.slice(entry.sliceStart, entry.sliceEnd);
+            if (!sliceVal)
+                continue;
+            segs.push({
+                node: entry.node,
+                sliceStart: entry.sliceStart,
+                start: offset,
+                end: offset + sliceVal.length,
+            });
+            concat += sliceVal;
+            offset += sliceVal.length;
         }
-        unwrapBrokenSplitGroups(container);
-        const runs = collectInlineRuns(container);
-        for (let r = runs.length - 1; r >= 0; r--) {
-            const run = runs[r];
-            let offset = 0;
-            const segs = [];
-            let concat = "";
-            for (const entry of run) {
-                const fullVal = entry.node.nodeValue || "";
-                const sliceVal = fullVal.slice(entry.sliceStart, entry.sliceEnd);
-                if (!sliceVal)
-                    continue;
-                segs.push({
-                    node: entry.node,
-                    sliceStart: entry.sliceStart,
-                    start: offset,
-                    end: offset + sliceVal.length,
-                });
-                concat += sliceVal;
-                offset += sliceVal.length;
+        if (segs.length < 2 || !concat.trim())
+            continue;
+        const clean = findHits(concat);
+        if (!clean.length)
+            continue;
+        for (let i = clean.length - 1; i >= 0; i--) {
+            const h = clean[i];
+            const matchStart = h.ms ?? h.s;
+            const matchEnd = h.me ?? h.e;
+            const matchRange = findOverlappingRange(segs, matchStart, matchEnd);
+            if (matchRange.count < 2)
+                continue;
+            let valRange = findOverlappingRange(segs, h.s, h.e);
+            if (valRange.count < 1)
+                continue;
+            let effectiveStart = h.s;
+            let startSeg = valRange.startIdx;
+            const endSeg = valRange.endIdx;
+            while (startSeg < endSeg) {
+                const segText = concat.slice(segs[startSeg].start, segs[startSeg].end);
+                if (CONNECTOR_END_RE.test(segText))
+                    break;
+                const nextStart = segs[startSeg + 1].start;
+                const tail = concat.slice(nextStart, h.e);
+                const subHits = findHits(tail);
+                const standalone = subHits.find((sh) =>
+                    sh.kind === h.kind &&
+                    tail.slice(0, sh.s).trim() === "" &&
+                    nextStart + sh.e === h.e);
+                if (!standalone)
+                    break;
+                effectiveStart = nextStart + standalone.s;
+                startSeg++;
             }
-            if (segs.length < 2 || !concat.trim())
-                continue;
-            const clean = findHits(concat);
-            if (!clean.length)
-                continue;
-            for (let i = clean.length - 1; i >= 0; i--) {
-                const h = clean[i];
-                const matchStart = h.ms ?? h.s;
-                const matchEnd = h.me ?? h.e;
-                const matchRange = findOverlappingRange(segs, matchStart, matchEnd);
-                if (matchRange.count < 2)
-                    continue;
-                const valRange = findOverlappingRange(segs, h.s, h.e);
+            if (effectiveStart !== h.s) {
+                valRange = findOverlappingRange(segs, effectiveStart, h.e);
                 if (valRange.count < 1)
                     continue;
-                const fakeFull = currentMode === "fake" ? fakeValue(h.kind, concat.slice(h.s, h.e)) : undefined;
-                const groupSpans = [];
-                for (let k = valRange.endIdx; k >= valRange.startIdx; k--) {
-                    const seg = segs[k];
-                    if (!seg.node.isConnected)
-                        continue;
-                    const localStart = Math.max(0, h.s - seg.start);
-                    const localEnd = Math.min(seg.end - seg.start, h.e - seg.start);
-                    if (localStart >= localEnd)
-                        continue;
-                    try {
-                        const sp = maskNode(seg.node, seg.sliceStart + localStart, seg.sliceStart + localEnd, h.kind, currentMode, {
-                            fakeTextOverride: currentMode === "fake" ? (k === valRange.startIdx ? fakeFull : "") : undefined,
-                        });
-                        if (sp)
-                            groupSpans.unshift(sp);
-                    }
-                    catch {
-                        /* node changed under us; skip */
-                    }
+            }
+            const fakeFull = currentMode === "fake" ? fakeValue(h.kind, concat.slice(effectiveStart, h.e)) : undefined;
+            const groupSpans = [];
+            for (let k = valRange.endIdx; k >= valRange.startIdx; k--) {
+                const seg = segs[k];
+                if (!seg.node.isConnected)
+                    continue;
+                const localStart = Math.max(0, effectiveStart - seg.start);
+                const localEnd = Math.min(seg.end - seg.start, h.e - seg.start);
+                if (localStart >= localEnd)
+                    continue;
+                try {
+                    const sp = maskNode(seg.node, seg.sliceStart + localStart, seg.sliceStart + localEnd, h.kind, currentMode, {
+                        fakeTextOverride: currentMode === "fake" ? (k === valRange.startIdx ? fakeFull : "") : undefined,
+                    });
+                    if (sp)
+                        groupSpans.unshift(sp);
                 }
-                if (groupSpans.length > 1) {
-                    for (const sp of groupSpans)
-                        maskGroups.set(sp, groupSpans);
-                    count++;
+                catch {
+                    /* node changed under us; skip */
                 }
-                else if (groupSpans.length === 1) {
-                    count++;
+            }
+            if (groupSpans.length > 1) {
+                for (const sp of groupSpans) {
+                    maskGroups.set(sp, groupSpans);
+                    ownedSplitSpans.add(sp);
                 }
+                count++;
+            }
+            else if (groupSpans.length === 1) {
+                count++;
             }
         }
     }
@@ -1716,11 +2355,11 @@ function scanInlineGroups(root) {
 }
 function isEligibleReadonlyInput(el) {
     const tag = upperTag(el);
-    if (tag === "INPUT" && el.readOnly && !el.disabled &&
+    if (tag === "INPUT" && (el.readOnly || el.disabled) &&
         READONLY_INPUT_TYPES.has((el.type || "").toLowerCase())) {
         return true;
     }
-    return tag === "TEXTAREA" && el.readOnly && !el.disabled;
+    return tag === "TEXTAREA" && (el.readOnly || el.disabled);
 }
 function unmaskReadonlyInput(inp) {
     ownedReadonlyInputs.delete(inp);
@@ -1735,6 +2374,78 @@ function unmaskReadonlyInput(inp) {
         revealedMeta.delete(inp);
     }
 }
+function scanSingleProtectedInput(inp) {
+    if (!inp || !inp.isConnected) {
+        if (inp && ownedReadonlyInputs.has(inp))
+            unmaskReadonlyInput(inp);
+        return 0;
+    }
+    const anc = parentComposed(inp);
+    if (hasSkippedTagAncestor(anc)) {
+        if (ownedReadonlyInputs.has(inp)) {
+            unmaskReadonlyInput(inp);
+            return 1;
+        }
+        return 0;
+    }
+    const val = inp.value || "";
+    const hits = val.trim() ? findHits(val) : [];
+    if (ownedReadonlyInputs.has(inp)) {
+        if (!isEligibleReadonlyInput(inp) || !hits.length) {
+            unmaskReadonlyInput(inp);
+            return 1;
+        }
+        const targetMode = currentMode === "solid" ? "solid" : "blur";
+        const modeCls = modeClasses[targetMode];
+        if (revealedMaskEls.has(inp)) {
+            const meta = revealedMeta.get(inp);
+            if (meta && meta.revealedValue !== undefined && val !== meta.revealedValue) {
+                revealedMaskEls.delete(inp);
+                revealedMeta.delete(inp);
+                withInternalMutation(() => {
+                    inp.classList.remove(...ALL_MODE_CLASSES);
+                    inp.classList.add(CLS_MASK, modeCls);
+                    if (meta.hadManual) {
+                        inp.classList.add(CLS_MANUALBLUR);
+                        ownedManualBlurEls.add(inp);
+                    }
+                    if (meta.hadClick) {
+                        inp.classList.add(CLS_CLICKBLUR);
+                        ownedClickBlurEls.add(inp);
+                    }
+                });
+                spanKindMap.set(inp, hits[0].kind);
+                spanModeMap.set(inp, targetMode);
+                return 1;
+            }
+            return 0;
+        }
+        spanKindMap.set(inp, hits[0].kind);
+        spanModeMap.set(inp, targetMode);
+        if (!inp.classList.contains(CLS_MASK) || !inp.classList.contains(modeCls)) {
+            withInternalMutation(() => {
+                inp.classList.remove(...ALL_MODE_CLASSES);
+                inp.classList.add(CLS_MASK, modeCls);
+            });
+        }
+        return 0;
+    }
+    if (inp.isContentEditable || isSkippedAncestor(anc))
+        return 0;
+    if (!isEligibleReadonlyInput(inp) || isOwnedProtected(inp) || revealedMaskEls.has(inp))
+        return 0;
+    if (!hits.length)
+        return 0;
+    const targetMode = currentMode === "solid" ? "solid" : "blur";
+    const modeCls = modeClasses[targetMode];
+    withInternalMutation(() => {
+        inp.classList.add(CLS_MASK, modeCls);
+    });
+    ownedReadonlyInputs.add(inp);
+    spanKindMap.set(inp, hits[0].kind);
+    spanModeMap.set(inp, targetMode);
+    return 1;
+}
 function scanReadonlyInputs(root) {
     const candidates = new Set();
     const consider = (el) => {
@@ -1744,106 +2455,171 @@ function scanReadonlyInputs(root) {
     };
     if (root.nodeType === Node.ELEMENT_NODE)
         consider(root);
-    root.querySelectorAll?.("input[readonly], textarea[readonly]").forEach((el) => consider(el));
+    root.querySelectorAll?.("input[readonly], input[disabled], textarea[readonly], textarea[disabled]").forEach((el) => consider(el));
     for (const el of ownedReadonlyInputs) {
         if (isElementInRoot(el, root))
             candidates.add(el);
     }
     let count = 0;
-    for (const inp of candidates) {
-        if (!inp.isConnected) {
-            if (ownedReadonlyInputs.has(inp))
-                unmaskReadonlyInput(inp);
-            continue;
-        }
-        const anc = parentComposed(inp);
-        if (hasSkippedTagAncestor(anc)) {
-            if (ownedReadonlyInputs.has(inp)) {
-                unmaskReadonlyInput(inp);
-                count++;
-            }
-            continue;
-        }
-        const val = inp.value || "";
-        const hits = val.trim() ? findHits(val) : [];
-        if (ownedReadonlyInputs.has(inp)) {
-            if (!isEligibleReadonlyInput(inp) || !hits.length) {
-                unmaskReadonlyInput(inp);
-                count++;
-                continue;
-            }
-            const targetMode = currentMode === "solid" ? "solid" : "blur";
-            const modeCls = modeClasses[targetMode];
-            if (revealedMaskEls.has(inp)) {
-                const meta = revealedMeta.get(inp);
-                if (meta && meta.revealedValue !== undefined && val !== meta.revealedValue) {
-                    revealedMaskEls.delete(inp);
-                    revealedMeta.delete(inp);
-                    withInternalMutation(() => {
-                        inp.classList.remove(...ALL_MODE_CLASSES);
-                        inp.classList.add(CLS_MASK, modeCls);
-                        if (meta.hadManual) {
-                            inp.classList.add(CLS_MANUALBLUR);
-                            ownedManualBlurEls.add(inp);
-                        }
-                        if (meta.hadClick) {
-                            inp.classList.add(CLS_CLICKBLUR);
-                            ownedClickBlurEls.add(inp);
-                        }
-                    });
-                    spanKindMap.set(inp, hits[0].kind);
-                    spanModeMap.set(inp, targetMode);
-                    count++;
+    for (const inp of candidates)
+        count += scanSingleProtectedInput(inp);
+    return count;
+}
+const SYNC_SCAN_BUDGET_MS = 12;
+const OVERFLOW_SCAN_DELAY_MS = 16;
+const activeScanJobs = [];
+let workFrameId = null;
+let workFrameIsRaf = false;
+function cancelWorkFrame() {
+    if (workFrameId !== null) {
+        if (workFrameIsRaf && typeof cancelAnimationFrame === "function")
+            cancelAnimationFrame(workFrameId);
+        else
+            clearTimeout(workFrameId);
+        workFrameId = null;
+        workFrameIsRaf = false;
+    }
+}
+function createScanJob(root) {
+    const doc = root instanceof Document ? root : root.ownerDocument;
+    if (!doc)
+        return null;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+            if (n.nodeType === Node.ELEMENT_NODE) {
+                if (n === panicOverlayEl || n === leakveilStyleEl || injectedShadowStyles.has(n) ||
+                    isOwnedProtected(n) || n.isContentEditable) {
+                    return NodeFilter.FILTER_REJECT;
                 }
-                continue;
+                const tag = upperTag(n);
+                if (SKIP_TAGS.has(tag) && tag !== "INPUT" && tag !== "TEXTAREA")
+                    return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
             }
-            spanKindMap.set(inp, hits[0].kind);
-            spanModeMap.set(inp, targetMode);
-            if (!inp.classList.contains(CLS_MASK) || !inp.classList.contains(modeCls)) {
-                withInternalMutation(() => {
-                    inp.classList.remove(...ALL_MODE_CLASSES);
-                    inp.classList.add(CLS_MASK, modeCls);
-                });
+            if (n.nodeType === Node.TEXT_NODE) {
+                if (!n.nodeValue || n.nodeValue.trim().length < 2)
+                    return NodeFilter.FILTER_REJECT;
+                const pe = n.parentElement;
+                if (pe && (SKIP_TAGS.has(upperTag(pe)) || isOwnedProtected(pe) || pe.isContentEditable))
+                    return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
             }
-            continue;
+            return NodeFilter.FILTER_SKIP;
+        },
+    });
+    return {
+        root,
+        walker,
+        started: false,
+        nextNode: null,
+    };
+}
+function visitScanElement(el) {
+    let count = 0;
+    if (el.shadowRoot) {
+        const isNew = !observedRoots.has(el.shadowRoot);
+        injectStyles(el.shadowRoot);
+        attachObserver(el.shadowRoot);
+        if (isNew || activeScanJobs.every((j) => j.root !== el.shadowRoot)) {
+            const srJob = createScanJob(el.shadowRoot);
+            if (srJob)
+                activeScanJobs.push(srJob);
         }
-        if (inp.isContentEditable || isSkippedAncestor(anc))
-            continue;
-        if (!isEligibleReadonlyInput(inp) || isOwnedProtected(inp) || revealedMaskEls.has(inp))
-            continue;
-        if (!hits.length)
-            continue;
-        const targetMode = currentMode === "solid" ? "solid" : "blur";
-        const modeCls = modeClasses[targetMode];
-        withInternalMutation(() => {
-            inp.classList.add(CLS_MASK, modeCls);
-        });
-        ownedReadonlyInputs.add(inp);
-        spanKindMap.set(inp, hits[0].kind);
-        spanModeMap.set(inp, targetMode);
-        count++;
+    }
+    const tag = upperTag(el);
+    if ((tag === "INPUT" || tag === "TEXTAREA") &&
+        (isEligibleReadonlyInput(el) || ownedReadonlyInputs.has(el))) {
+        count += scanSingleProtectedInput(el);
+    }
+    if (el.hasAttributes?.()) {
+        count += scanElementAttributes(el);
+    }
+    if (INLINE_GROUP_TAGS.has(tag) && el.childNodes.length >= 2) {
+        count += scanInlineContainer(el);
     }
     return count;
 }
-function scanRoot(root, { deferPixelate = false } = {}) {
-    if (!root || !autoEnabled || patterns.length === 0)
+function visitScanTextNode(tn) {
+    if (!tn.isConnected || !tn.nodeValue || tn.nodeValue.trim().length < 2)
         return 0;
-    const shadowRoots = [];
-    collectShadowRoots(root, shadowRoots);
+    const pe = tn.parentElement;
+    if (pe && (SKIP_TAGS.has(upperTag(pe)) || isOwnedProtected(pe) || pe.isContentEditable))
+        return 0;
+    return maskTextNodeMatches(tn);
+}
+function processScanWork(deadline, { deferPixelate = true } = {}) {
+    if (!autoEnabled || patterns.length === 0) {
+        activeScanJobs.length = 0;
+        return 0;
+    }
     const prevQueue = deferredPixelateQueue;
     const batchQueue = currentMode === "pixelate" ? [] : null;
     deferredPixelateQueue = batchQueue;
     let count = 0;
+    let steps = 0;
     try {
-        count = scanInlineGroups(root);
-        for (const sr of shadowRoots)
-            count += scanInlineGroups(sr);
-        const nodes = [];
-        textNodesIn(root, nodes);
-        for (const sr of shadowRoots)
-            textNodesIn(sr, nodes);
-        for (const node of nodes)
-            count += maskTextNodeMatches(node);
+        while (activeScanJobs.length > 0) {
+            const job = activeScanJobs[0];
+            const root = job.root;
+            const connected = root.nodeType === 11
+                ? Boolean(root.host?.isConnected)
+                : (root === document ? true : root.isConnected !== false);
+            if (!connected) {
+                activeScanJobs.shift();
+                continue;
+            }
+            if (!job.started) {
+                job.started = true;
+                const rootAnc = root.nodeType === 11 ? root.host : parentComposed(root);
+                if (rootAnc && (isSkippedAncestor(rootAnc) || closestOwnedComposed(rootAnc, isOwnedProtected))) {
+                    activeScanJobs.shift();
+                    continue;
+                }
+                if (root.nodeType === 11) {
+                    count += scanInlineContainer(root);
+                }
+                else if (root.nodeType === Node.ELEMENT_NODE) {
+                    if (isOwnedProtected(root) || root.isContentEditable) {
+                        activeScanJobs.shift();
+                        continue;
+                    }
+                    const rootTag = upperTag(root);
+                    if (SKIP_TAGS.has(rootTag) && rootTag !== "INPUT" && rootTag !== "TEXTAREA") {
+                        activeScanJobs.shift();
+                        continue;
+                    }
+                    if (!INLINE_GROUP_TAGS.has(rootTag)) {
+                        const anc = root.closest?.(INLINE_GROUP_SELECTOR);
+                        if (anc)
+                            count += scanInlineContainer(anc);
+                        else if (root.parentNode?.nodeType === 11)
+                            count += scanInlineContainer(root.parentNode);
+                    }
+                    count += visitScanElement(root);
+                    steps++;
+                }
+                job.nextNode = job.walker.nextNode();
+            }
+            while (job.nextNode) {
+                if (steps > 0 && (steps & 31) === 0 && nowMs() >= deadline) {
+                    return count;
+                }
+                const cur = job.nextNode;
+                if (cur.nodeType === Node.TEXT_NODE) {
+                    job.nextNode = job.walker.nextNode();
+                    count += visitScanTextNode(cur);
+                }
+                else if (cur.nodeType === Node.ELEMENT_NODE) {
+                    count += visitScanElement(cur);
+                    job.nextNode = job.walker.nextNode();
+                }
+                else {
+                    job.nextNode = job.walker.nextNode();
+                }
+                steps++;
+            }
+            activeScanJobs.shift();
+        }
     }
     finally {
         deferredPixelateQueue = prevQueue;
@@ -1854,16 +2630,108 @@ function scanRoot(root, { deferPixelate = false } = {}) {
                 flushDeferredPixelate(batchQueue);
         }
     }
-    count += scanReadonlyInputs(root);
-    for (const sr of shadowRoots)
-        count += scanReadonlyInputs(sr);
     return count;
 }
-// ------------------------------------------------------ mutation watching ----
-const SYNC_SCAN_BUDGET_MS = 12;
-const OVERFLOW_SCAN_DELAY_MS = 16;
+function scheduleWorkFrame() {
+    if (!isExtensionContextValid() || workFrameId !== null || activeScanJobs.length === 0)
+        return;
+    const run = () => {
+        workFrameId = null;
+        workFrameIsRaf = false;
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
+        if (!autoEnabled || patterns.length === 0 || activeScanJobs.length === 0) {
+            activeScanJobs.length = 0;
+            return;
+        }
+        processScanWork(nowMs() + SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
+        takeObserverRecords();
+        reportBadge();
+        if (activeScanJobs.length > 0)
+            scheduleWorkFrame();
+    };
+    if (typeof requestAnimationFrame === "function") {
+        workFrameIsRaf = true;
+        workFrameId = requestAnimationFrame(run);
+    }
+    else {
+        workFrameIsRaf = false;
+        workFrameId = setTimeout(run, 0);
+    }
+}
+function enqueueScanRoot(root) {
+    if (!root)
+        return;
+    if (root.nodeType === Node.TEXT_NODE) {
+        if (!root.isConnected)
+            return;
+        const p = root.parentNode;
+        const el = root.parentElement || (p && p.nodeType === 11 ? p.host : null);
+        if (!el || isSkippedAncestor(el) || closestOwnedComposed(el, isOwnedProtected))
+            return;
+        if (p && p.nodeType === 11) {
+            scanInlineContainer(p);
+        }
+        else if (root.parentElement &&
+            (root.parentElement.childNodes.length > 1 || INLINE_PASSTHROUGH_TAGS.has(upperTag(root.parentElement)))) {
+            const grp = INLINE_GROUP_TAGS.has(upperTag(root.parentElement))
+                ? root.parentElement
+                : root.parentElement.closest?.(INLINE_GROUP_SELECTOR);
+            if (grp)
+                scanInlineContainer(grp);
+        }
+        if (root.isConnected)
+            maskTextNodeMatches(root);
+        return;
+    }
+    if (root.nodeType === Node.ELEMENT_NODE &&
+        (upperTag(root) === "INPUT" || upperTag(root) === "TEXTAREA")) {
+        if (isEligibleReadonlyInput(root) || ownedReadonlyInputs.has(root))
+            scanSingleProtectedInput(root);
+        if (root.hasAttributes?.())
+            scanElementAttributes(root);
+        return;
+    }
+    if (activeScanJobs.some((j) => j.root === root))
+        return;
+    const job = createScanJob(root);
+    if (job)
+        activeScanJobs.push(job);
+}
+function scanRoot(root, { deferPixelate = false } = {}) {
+    if (!root || !autoEnabled || patterns.length === 0)
+        return 0;
+    const prevQueue = deferredPixelateQueue;
+    const batchQueue = currentMode === "pixelate" ? [] : null;
+    deferredPixelateQueue = batchQueue;
+    let count = 0;
+    try {
+        if (root.nodeType === Node.TEXT_NODE) {
+            enqueueScanRoot(root);
+            return 0;
+        }
+        enqueueScanRoot(root);
+        count += processScanWork(nowMs() + SYNC_SCAN_BUDGET_MS, { deferPixelate });
+    }
+    finally {
+        deferredPixelateQueue = prevQueue;
+        if (batchQueue && batchQueue.length) {
+            if (deferPixelate)
+                scheduleRafPixelate(batchQueue);
+            else
+                flushDeferredPixelate(batchQueue);
+        }
+    }
+    if (activeScanJobs.length > 0)
+        scheduleWorkFrame();
+    return count;
+}
 const observedRoots = new Map(); // root -> MutationObserver
 const pending = new Set();
+const pendingAttrEls = new Set();
+const pendingClickBlurRoots = new Set();
 let readonlyScanNeeded = false;
 let clickBlurPending = false;
 let scanScheduled = false;
@@ -1905,11 +2773,14 @@ function invalidateMutatedMask(maskEl) {
         });
     }
     ownedMaskSpans.delete(maskEl);
+    ownedSplitSpans.delete(maskEl);
+    activePixelateSpans.delete(maskEl);
     originalMaskText.delete(maskEl);
     expectedMaskText.delete(maskEl);
     expectedMaskCanvas.delete(maskEl);
     spanKindMap.delete(maskEl);
     spanModeMap.delete(maskEl);
+    spanHitCountMap.delete(maskEl);
     maskGroups.delete(maskEl);
     clearProtectedStyleProps(maskEl, true);
     const hadManual = ownedManualBlurEls.has(maskEl);
@@ -2088,46 +2959,85 @@ function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = tru
         return;
     }
     const start = nowMs();
+    const deadline = start + budgetMs;
     pruneDisconnectedShadowRoots();
     pruneDisconnectedOwned();
     const scannedRoots = new Set();
     let processed = 0;
     let exhausted = false;
-    for (const n of pending) {
-        if (processed > 0 && nowMs() - start >= budgetMs) {
-            exhausted = true;
-            break;
-        }
-        pending.delete(n);
-        const connected = n.nodeType === 11 ? Boolean(n.host?.isConnected) : n.isConnected !== false;
-        if (!connected)
-            continue;
-        if (scannedRoots.size > 0 && n.nodeType === Node.ELEMENT_NODE) {
-            let covered = false;
-            let anc = n.parentElement;
-            while (anc) {
-                if (scannedRoots.has(anc)) {
-                    covered = true;
-                    break;
-                }
-                anc = anc.parentElement;
+    const prevQueue = deferredPixelateQueue;
+    const batchQueue = currentMode === "pixelate" ? [] : null;
+    deferredPixelateQueue = batchQueue;
+    try {
+        for (const el of pendingAttrEls) {
+            if (processed > 0 && nowMs() >= deadline) {
+                exhausted = true;
+                break;
             }
-            if (covered)
+            pendingAttrEls.delete(el);
+            if (!el.isConnected || !autoEnabled || patterns.length === 0)
                 continue;
-        }
-        if (autoEnabled && patterns.length > 0) {
             try {
-                scanRoot(n, { deferPixelate });
-                scannedRoots.add(n);
+                scanElementAttributes(el);
             }
             catch {
                 /* ignore */
             }
+            processed++;
         }
-        processed++;
+        if (!exhausted) {
+            for (const n of pending) {
+                if (processed > 0 && nowMs() >= deadline) {
+                    exhausted = true;
+                    break;
+                }
+                pending.delete(n);
+                const connected = n.nodeType === 11 ? Boolean(n.host?.isConnected) : n.isConnected !== false;
+                if (!connected)
+                    continue;
+                if (scannedRoots.size > 0 && n.nodeType === Node.ELEMENT_NODE) {
+                    let covered = false;
+                    let anc = n.parentElement;
+                    while (anc) {
+                        if (scannedRoots.has(anc)) {
+                            covered = true;
+                            break;
+                        }
+                        anc = anc.parentElement;
+                    }
+                    if (covered)
+                        continue;
+                }
+                if (autoEnabled && patterns.length > 0) {
+                    try {
+                        enqueueScanRoot(n);
+                        if (n.nodeType !== Node.TEXT_NODE)
+                            scannedRoots.add(n);
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                }
+                processed++;
+            }
+        }
+        if (autoEnabled && patterns.length > 0 && activeScanJobs.length > 0) {
+            processScanWork(deadline, { deferPixelate });
+            if (activeScanJobs.length > 0)
+                exhausted = true;
+        }
     }
-    if (autoEnabled && patterns.length > 0 && (readonlyScanNeeded || processed > 0)) {
-        if (!exhausted && (processed === 0 || nowMs() - start < budgetMs)) {
+    finally {
+        deferredPixelateQueue = prevQueue;
+        if (batchQueue && batchQueue.length) {
+            if (deferPixelate)
+                scheduleRafPixelate(batchQueue);
+            else
+                flushDeferredPixelate(batchQueue);
+        }
+    }
+    if (autoEnabled && patterns.length > 0 && readonlyScanNeeded) {
+        if (!exhausted && (processed === 0 || nowMs() < deadline)) {
             readonlyScanNeeded = false;
             try {
                 scanReadonlyInputs(document);
@@ -2140,17 +3050,25 @@ function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = tru
                 /* ignore */
             }
         }
-        else {
-            readonlyScanNeeded = true;
-        }
     }
-    if (!exhausted && (clickBlurPending || processed > 0)) {
+    if (!exhausted && (clickBlurPending || pendingClickBlurRoots.size > 0)) {
         clickBlurPending = false;
-        applyRemembered(); // re-apply cached click-blurs on SPA rerenders without storage I/O
+        if (pendingClickBlurRoots.size > 0) {
+            for (const r of Array.from(pendingClickBlurRoots)) {
+                pendingClickBlurRoots.delete(r);
+                if (r === document || r.isConnected)
+                    applyRemembered(r);
+            }
+        }
+        else {
+            applyRemembered(document);
+        }
     }
     takeObserverRecords();
     reportBadge();
-    if (pending.size || readonlyScanNeeded || clickBlurPending)
+    if (activeScanJobs.length > 0)
+        scheduleWorkFrame();
+    if (pending.size || pendingAttrEls.size || readonlyScanNeeded || clickBlurPending || pendingClickBlurRoots.size)
         scheduleScan(OVERFLOW_SCAN_DELAY_MS);
 }
 function scheduleScan(delay = OVERFLOW_SCAN_DELAY_MS) {
@@ -2207,8 +3125,6 @@ function attachObserver(root) {
                                 if (upperTag(n) === "DIALOG")
                                     sawModalChange = true;
                             }
-                            if (autoEnabled)
-                                readonlyScanNeeded = true;
                         });
                         m.addedNodes.forEach((n) => {
                             if (n === leakveilStyleEl || n === panicOverlayEl || n === ownShadowStyle)
@@ -2216,13 +3132,18 @@ function attachObserver(root) {
                             if (n.nodeType === Node.ELEMENT_NODE) {
                                 const isOwnMask = ownedMaskSpans.has(n) ||
                                     (upperTag(n) === "CANVAS" && ownedMaskSpans.has(n.parentElement) && n === expectedMaskCanvas.get(n.parentElement));
-                                if (!isOwnMask)
+                                if (!isOwnMask) {
                                     sawClickBlurMutation = true;
+                                    if (shouldApplyClickBlur)
+                                        pendingClickBlurRoots.add(n);
+                                }
                                 if (upperTag(n) === "DIALOG" || n.querySelector?.("dialog"))
                                     sawModalChange = true;
                             }
                             else if (n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
                                 sawClickBlurMutation = true;
+                                if (shouldApplyClickBlur)
+                                    pendingClickBlurRoots.add(document);
                             }
                             if (!autoEnabled)
                                 return;
@@ -2230,10 +3151,10 @@ function attachObserver(root) {
                                 const pn = n.parentNode;
                                 if (pn && pn.nodeType === 11) {
                                     if (pn.host && !isSkippedAncestor(pn.host) && !closestOwnedComposed(pn.host, isOwnedProtected))
-                                        pending.add(pn);
+                                        pending.add(n);
                                     return;
                                 }
-                                // textContent replacement adds a bare Text node - queue its parent
+                                // textContent replacement adds a bare Text node - queue only the Text node
                                 const p = n.parentElement;
                                 if (p && p !== panicOverlayEl) {
                                     const maskEl = closestOwnedComposed(p, isOwnedAutoMask);
@@ -2245,7 +3166,7 @@ function attachObserver(root) {
                                             pending.add(p);
                                     }
                                     else if (!maskEl) {
-                                        pending.add(p);
+                                        pending.add(n);
                                     }
                                 }
                                 return;
@@ -2280,7 +3201,7 @@ function attachObserver(root) {
                         const pn = t.parentNode;
                         if (pn && pn.nodeType === 11) {
                             if (pn.host && !isSkippedAncestor(pn.host) && !closestOwnedComposed(pn.host, isOwnedProtected))
-                                pending.add(pn);
+                                pending.add(t);
                         }
                         else if (t.parentElement) {
                             const p = t.parentElement;
@@ -2293,28 +3214,29 @@ function attachObserver(root) {
                                     pending.add(p);
                             }
                             else if (!maskEl) {
-                                pending.add(p);
+                                pending.add(t);
                             }
                         }
                     }
                     else if (m.type === "attributes") {
                         const el = m.target;
-                        if (m.attributeName === "open") {
+                        const attrName = m.attributeName;
+                        if (attrName === "open") {
                             sawModalChange = true;
                         }
-                        else if (m.attributeName === "class" || m.attributeName === "style") {
+                        else if (attrName === "class" || attrName === "style") {
                             if (el && el.nodeType === 1) {
                                 if (el === panicOverlayEl) {
                                     if (panicOn)
                                         sawPanicTamper = true;
                                 }
                                 else if (isOwnedProtected(el)) {
-                                    if (reassertOwnedElement(el, m.attributeName))
+                                    if (reassertOwnedElement(el, attrName))
                                         repaired = true;
                                 }
                             }
                         }
-                        else if (m.attributeName === "contenteditable") {
+                        else if (attrName === "contenteditable") {
                             // Do NOT destroy existing masks when contenteditable is toggled;
                             // only scan newly non-editable elements.
                             if (el && el.nodeType === 1 && !el.isContentEditable && autoEnabled) {
@@ -2322,12 +3244,18 @@ function attachObserver(root) {
                             }
                         }
                         else if (autoEnabled &&
-                            (m.attributeName === "readonly" || m.attributeName === "value" ||
-                                m.attributeName === "type" || m.attributeName === "disabled")) {
+                            (attrName === "readonly" || attrName === "value" ||
+                                attrName === "type" || attrName === "disabled")) {
                             if (el && el.nodeType === 1 &&
                                 (upperTag(el) === "INPUT" || upperTag(el) === "TEXTAREA") &&
                                 (isEligibleReadonlyInput(el) || ownedReadonlyInputs.has(el))) {
                                 pending.add(el);
+                            }
+                        }
+                        else if (autoEnabled && SENSITIVE_ATTR_SET.has(attrName) && el && el.nodeType === 1) {
+                            if (expectedAttrValues.get(el)?.get(attrName) !== el.getAttribute(attrName)) {
+                                deleteSavedAttr(el, attrName);
+                                pendingAttrEls.add(el);
                             }
                         }
                     }
@@ -2367,7 +3295,7 @@ function attachObserver(root) {
             if (repaired)
                 takeObserverRecords();
         }
-        if ((autoEnabled && (pending.size || readonlyScanNeeded)) || clickBlurPending)
+        if ((autoEnabled && (pending.size || pendingAttrEls.size || readonlyScanNeeded)) || clickBlurPending)
             drainPendingQueue(SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
     });
     const obsOpts = {
@@ -2375,7 +3303,10 @@ function attachObserver(root) {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["open", "readonly", "value", "type", "disabled", "contenteditable", "class", "style"],
+        attributeFilter: [
+            "open", "readonly", "value", "type", "disabled", "contenteditable",
+            "class", "style", "title", "alt", "placeholder", "aria-label", "href",
+        ],
     };
     mo.observe(root, obsOpts);
     if (root instanceof ShadowRoot)
@@ -2574,27 +3505,32 @@ async function rememberSelector(sel) {
         return false;
     }
 }
-function applyRemembered() {
-    if (!isExtensionContextValid() || sitePaused || !rememberedSelectors.length)
+function applyRemembered(root = document) {
+    if (!isExtensionContextValid() || sitePaused || !rememberedSelectors.length || !root)
         return 0;
     let applied = 0;
+    const applyToEl = (el) => {
+        if (!ownedClickBlurEls.has(el) && !revealedMaskEls.has(el)) {
+            ownedClickBlurEls.add(el);
+            withInternalMutation(() => {
+                el.classList.add(CLS_CLICKBLUR);
+            });
+            applied++;
+        }
+        else if (ownedClickBlurEls.has(el) && !revealedMaskEls.has(el) && !el.classList.contains(CLS_CLICKBLUR)) {
+            withInternalMutation(() => {
+                el.classList.add(CLS_CLICKBLUR);
+            });
+            applied++;
+        }
+    };
     for (const sel of rememberedSelectors) {
         try {
-            document.querySelectorAll(sel).forEach((el) => {
-                if (!ownedClickBlurEls.has(el) && !revealedMaskEls.has(el)) {
-                    ownedClickBlurEls.add(el);
-                    withInternalMutation(() => {
-                        el.classList.add(CLS_CLICKBLUR);
-                    });
-                    applied++;
-                }
-                else if (ownedClickBlurEls.has(el) && !revealedMaskEls.has(el) && !el.classList.contains(CLS_CLICKBLUR)) {
-                    withInternalMutation(() => {
-                        el.classList.add(CLS_CLICKBLUR);
-                    });
-                    applied++;
-                }
-            });
+            if (root !== document && root.nodeType === Node.ELEMENT_NODE) {
+                if (root.matches?.(sel))
+                    applyToEl(root);
+            }
+            root.querySelectorAll?.(sel).forEach(applyToEl);
         }
         catch {
             /* stale selector */
@@ -2789,6 +3725,8 @@ function setAutoElementRevealed(el, reveal) {
                 withInternalMutation(() => {
                     m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
                 });
+                if (ownedAttrEls.has(m))
+                    temporarilyRestoreAttrs(m);
             }
             else {
                 const meta = revealedMeta.get(m);
@@ -2808,10 +3746,13 @@ function setAutoElementRevealed(el, reveal) {
                         ownedClickBlurEls.add(m);
                     }
                 });
+                if (ownedAttrEls.has(m))
+                    reapplyRedactedAttrs(m);
             }
             continue;
         }
         const orig = originalMaskText.get(m);
+        const parentAnchor = m.closest?.("a");
         if (reveal) {
             const prevMode = spanModeMap.get(m) || "solid";
             const modeCls = modeClasses[prevMode] || modeClasses.solid;
@@ -2820,12 +3761,43 @@ function setAutoElementRevealed(el, reveal) {
             const hadClick = ownedClickBlurEls.has(m);
             revealedMeta.set(m, { modeClass: modeCls, fakeText, hadManual, hadClick });
             revealedMaskEls.add(m);
+            activePixelateSpans.delete(m);
             clearProtectedStyleProps(m, false);
             withInternalMutation(() => {
                 m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
                 if (orig !== undefined)
                     m.textContent = orig;
             });
+            if (parentAnchor && ownedAttrEls.has(parentAnchor))
+                temporarilyRestoreAttrs(parentAnchor);
+        }
+        else if (collapsedMaskSpans.has(m) && orig !== undefined) {
+            const meta = revealedMeta.get(m);
+            revealedMaskEls.delete(m);
+            clearProtectedStyleProps(m, false);
+            const { effectiveMode, redactedFull, hitCount, firstKind } = buildCollapsedMaskPayload(orig, activeMode);
+            const modeCls = modeClasses[effectiveMode];
+            withInternalMutation(() => {
+                m.classList.remove(...ALL_MODE_CLASSES);
+                m.classList.add(CLS_MASK, modeCls);
+                if (meta?.hadManual) {
+                    m.classList.add(CLS_MANUALBLUR);
+                    ownedManualBlurEls.add(m);
+                }
+                if (meta?.hadClick) {
+                    m.classList.add(CLS_CLICKBLUR);
+                    ownedClickBlurEls.add(m);
+                }
+                m.textContent = redactedFull;
+            });
+            spanKindMap.set(m, firstKind);
+            spanModeMap.set(m, effectiveMode);
+            spanHitCountMap.set(m, hitCount);
+            expectedMaskText.set(m, redactedFull);
+            expectedMaskCanvas.delete(m);
+            activePixelateSpans.delete(m);
+            if (parentAnchor && ownedAttrEls.has(parentAnchor))
+                reapplyRedactedAttrs(parentAnchor);
         }
         else {
             const meta = revealedMeta.get(m);
@@ -2856,6 +3828,7 @@ function setAutoElementRevealed(el, reveal) {
                 spanModeMap.set(m, "fake");
                 expectedMaskText.set(m, nextFake);
                 expectedMaskCanvas.delete(m);
+                activePixelateSpans.delete(m);
             }
             else if (activeMode === "pixelate" && orig !== undefined) {
                 const placeholder = solidMaskText(orig);
@@ -2874,6 +3847,7 @@ function setAutoElementRevealed(el, reveal) {
                 spanModeMap.set(m, "blur");
                 expectedMaskText.set(m, redacted);
                 expectedMaskCanvas.delete(m);
+                activePixelateSpans.delete(m);
             }
             else if (orig !== undefined) {
                 const redacted = solidMaskText(orig);
@@ -2883,7 +3857,10 @@ function setAutoElementRevealed(el, reveal) {
                 spanModeMap.set(m, "solid");
                 expectedMaskText.set(m, redacted);
                 expectedMaskCanvas.delete(m);
+                activePixelateSpans.delete(m);
             }
+            if (parentAnchor && ownedAttrEls.has(parentAnchor))
+                reapplyRedactedAttrs(parentAnchor);
         }
     }
     takeObserverRecords();
@@ -2917,6 +3894,8 @@ function toggleElementReveal(target, forceReveal) {
             withInternalMutation(() => {
                 target.classList.remove(CLS_MANUALBLUR, CLS_CLICKBLUR);
             });
+            if (ownedAttrEls.has(target))
+                temporarilyRestoreAttrs(target);
             takeObserverRecords();
         }
         else if (!next && isRev) {
@@ -2932,8 +3911,20 @@ function toggleElementReveal(target, forceReveal) {
                     ownedClickBlurEls.add(target);
                 }
             });
+            if (ownedAttrEls.has(target))
+                reapplyRedactedAttrs(target);
             takeObserverRecords();
         }
+        return true;
+    }
+    if (ownedAttrEls.has(target)) {
+        const isRev = revealedAttrEls.has(target);
+        const next = forceReveal !== undefined ? forceReveal : !isRev;
+        if (next && !isRev)
+            temporarilyRestoreAttrs(target);
+        else if (!next && isRev)
+            reapplyRedactedAttrs(target);
+        takeObserverRecords();
         return true;
     }
     return false;
@@ -2947,7 +3938,75 @@ function findInteractiveTargetFromEvent(e) {
         if (match)
             return match;
     }
+    for (const node of path) {
+        if (!node || node.nodeType !== 1)
+            continue;
+        const attrMatch = closestOwnedComposed(node, (n) => ownedAttrEls.has(n));
+        if (attrMatch)
+            return attrMatch;
+    }
     return null;
+}
+function rehideAllRevealed() {
+    let changed = false;
+    const seenGroups = new Set();
+    for (const el of Array.from(ownedMaskSpans)) {
+        if (!el.isConnected || !revealedMaskEls.has(el))
+            continue;
+        const grp = maskGroups.get(el);
+        if (grp) {
+            if (seenGroups.has(grp))
+                continue;
+            seenGroups.add(grp);
+        }
+        setAutoElementRevealed(el, false);
+        changed = true;
+    }
+    for (const el of Array.from(ownedReadonlyInputs)) {
+        if (!el.isConnected || !revealedMaskEls.has(el))
+            continue;
+        setAutoElementRevealed(el, false);
+        changed = true;
+    }
+    for (const el of Array.from(ownedClickBlurEls)) {
+        if (!el.isConnected || !revealedMaskEls.has(el))
+            continue;
+        if (toggleElementReveal(el, false))
+            changed = true;
+    }
+    for (const el of Array.from(ownedManualBlurEls)) {
+        if (!el.isConnected || !revealedMaskEls.has(el))
+            continue;
+        if (toggleElementReveal(el, false))
+            changed = true;
+    }
+    for (const el of Array.from(ownedAttrEls)) {
+        if (!el.isConnected || !revealedAttrEls.has(el))
+            continue;
+        if (reapplyRedactedAttrs(el))
+            changed = true;
+    }
+    if (changed) {
+        takeObserverRecords();
+        reportBadge(true);
+    }
+    return changed;
+}
+function onDocumentKeyDown(e) {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
+    if (!e.isTrusted || e.key !== "Escape" || pickMode || panicOn || e.defaultPrevented)
+        return;
+    try {
+        if (refreshOpenModalDialogs().length > 0 || document.querySelector('dialog[open], [aria-modal="true"]'))
+            return;
+    }
+    catch {
+        /* ignore */
+    }
+    rehideAllRevealed();
 }
 function onDocumentClick(e) {
     if (!isExtensionContextValid()) {
@@ -3006,6 +4065,7 @@ function onReadonlyInputEvent(e) {
 }
 document.addEventListener("click", onDocumentClick, true);
 document.addEventListener("contextmenu", onDocumentContextMenu, true);
+document.addEventListener("keydown", onDocumentKeyDown, true);
 for (const evName of ["change", "focus", "blur"]) {
     document.addEventListener(evName, onReadonlyInputEvent, true);
 }
@@ -3352,6 +4412,7 @@ function togglePanic(force) {
             panicOn = false;
             return;
         }
+        rehideAllRevealed();
         if (document.documentElement)
             collectShadowRoots(document.documentElement, []);
         if (!visible) {
@@ -3366,6 +4427,7 @@ function togglePanic(force) {
         takeObserverRecords();
     }
     else if (panicOverlayEl) {
+        rehideAllRevealed();
         try { panicOverlayEl.hidePopover(); } catch (_) { }
         withInternalMutation(() => {
             panicOverlayEl.remove();
@@ -3426,7 +4488,7 @@ function countLiveMasks() {
                 continue;
             seenGroups.add(grp);
         }
-        count++;
+        count += spanHitCountMap.get(el) || 1;
     }
     for (const el of ownedReadonlyInputs) {
         if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
@@ -3442,6 +4504,12 @@ function countLiveMasks() {
     }
     for (const el of ownedManualBlurEls) {
         if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
+            continue;
+        countedEls.add(el);
+        count++;
+    }
+    for (const el of ownedAttrEls) {
+        if (!el.isConnected || revealedAttrEls.has(el) || revealedMaskEls.has(el) || countedEls.has(el))
             continue;
         countedEls.add(el);
         count++;
@@ -3710,6 +4778,7 @@ function restoreMasksIn(root, { keepRevealed = false } = {}) {
         revealedMaskEls.delete(el);
         revealedMeta.delete(el);
     }
+    restoreAttributesIn(root, { keepRevealed });
 }
 function getEffectiveHostname() {
     const direct = normalizeHostname(location.hostname || "");
@@ -3742,6 +4811,39 @@ function getEffectiveHostname() {
 // -------------------------------------------------------------------- init ----
 let lastActiveProfileKey = null;
 let domContentLoadedBound = false;
+let windowLoadBound = false;
+let shadowCatchupScheduled = false;
+const shadowCatchupTimers = [];
+function runShadowCatchup() {
+    if (!isExtensionContextValid()) {
+        teardownInvalidatedContext();
+        return;
+    }
+    if (!autoEnabled || patterns.length === 0 || !document.documentElement)
+        return;
+    const newlyFound = discoverShadowRootsIn(document.documentElement, { deadline: nowMs() + SYNC_SCAN_BUDGET_MS });
+    if (!newlyFound.length)
+        return;
+    let changed = 0;
+    for (const sr of newlyFound)
+        changed += scanRoot(sr, { deferPixelate: true });
+    if (!sitePaused)
+        applyRemembered(document);
+    takeObserverRecords();
+    if (changed > 0 || activeScanJobs.length > 0)
+        reportBadge();
+}
+function scheduleShadowCatchups() {
+    if (shadowCatchupScheduled)
+        return;
+    shadowCatchupScheduled = true;
+    for (const delay of [500, 1500]) {
+        shadowCatchupTimers.push(setTimeout(runShadowCatchup, delay));
+    }
+}
+function onWindowLoad() {
+    runShadowCatchup();
+}
 function onDomContentLoaded() {
     if (!isExtensionContextValid()) {
         teardownInvalidatedContext();
@@ -3749,6 +4851,7 @@ function onDomContentLoaded() {
     }
     injectStyles();
     if (autoEnabled && document.documentElement) {
+        discoverShadowRootsIn(document.documentElement, { deadline: nowMs() + SYNC_SCAN_BUDGET_MS });
         scanRoot(document.documentElement, { deferPixelate: true });
     }
     if (!sitePaused) {
@@ -3816,6 +4919,10 @@ async function init(rescan = false) {
         pruneDisconnectedOwned();
         if (rescan) {
             pending.clear();
+            pendingAttrEls.clear();
+            pendingClickBlurRoots.clear();
+            activeScanJobs.length = 0;
+            cancelWorkFrame();
             readonlyScanNeeded = false;
             clickBlurPending = false;
             cancelRafPixelate();
@@ -3858,6 +4965,11 @@ async function init(rescan = false) {
             domContentLoadedBound = true;
             document.addEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
         }
+        if (document.readyState !== "complete" && !windowLoadBound) {
+            windowLoadBound = true;
+            window.addEventListener("load", onWindowLoad, { once: true });
+        }
+        scheduleShadowCatchups();
     }
     finally {
         liftBootVeil();
@@ -3955,8 +5067,16 @@ function teardownInvalidatedContext() {
     readonlyScanNeeded = false;
     clickBlurPending = false;
     pending.clear();
+    pendingAttrEls.clear();
+    pendingClickBlurRoots.clear();
+    activeScanJobs.length = 0;
+    cancelWorkFrame();
     liftBootVeil();
     cancelRafPixelate();
+    activePixelateSpans.clear();
+    while (shadowCatchupTimers.length) {
+        clearTimeout(shadowCatchupTimers.pop());
+    }
     clearTimeout(scanTimer);
     scanTimer = null;
     clearTimeout(badgeTimer);
@@ -3987,12 +5107,14 @@ function teardownInvalidatedContext() {
     disablePickMode();
     document.removeEventListener("click", onDocumentClick, true);
     document.removeEventListener("contextmenu", onDocumentContextMenu, true);
+    document.removeEventListener("keydown", onDocumentKeyDown, true);
     for (const evName of ["change", "focus", "blur"]) {
         document.removeEventListener(evName, onReadonlyInputEvent, true);
     }
     document.removeEventListener("toggle", onPopoverToggle, true);
     document.removeEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
     document.removeEventListener("prerenderingchange", onPrerenderingChange);
+    window.removeEventListener("load", onWindowLoad, { once: true });
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("pageshow", onPageShow);
     try {
@@ -4008,6 +5130,13 @@ function teardownInvalidatedContext() {
         /* context already gone */
     }
     togglePanic(false);
+    restoreAttributesIn(document, { keepRevealed: false });
+    for (const el of Array.from(ownedAttrEls)) {
+        if (el.isConnected)
+            restoreAttributesIn(el.getRootNode?.() || el, { keepRevealed: false });
+        else
+            ownedAttrEls.delete(el);
+    }
     for (const el of Array.from(ownedMaskSpans)) {
         if (el.isConnected)
             stripAutoMaskFromElement(el, false);

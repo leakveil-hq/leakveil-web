@@ -41,6 +41,7 @@ const harness = `
 ${extractStmt("MAX_CUSTOM_WORDS")}
 ${extractStmt("MAX_CUSTOM_WORD_LEN")}
 ${extractFn("normalizeDigits")}
+${extractFn("prepareScanText")}
 ${extractFn("luhnValid")}
 ${extractFn("ipv4Valid")}
 ${extractFn("ipv6Valid")}
@@ -56,6 +57,7 @@ let patterns = [];
 ${extractFn("findHits")}
 return {
     normalizeDigits,
+    prepareScanText,
     luhnValid,
     ipv4Valid,
     ipv6Valid,
@@ -68,7 +70,7 @@ return {
     getFakeCacheSize: () => fakeCache.size,
 };
 `;
-const { normalizeDigits, luhnValid, ipv4Valid, ipv6Valid, clearFakeCache, fakeValue, buildPatterns, findHits, setPatterns, getFakeCacheSize } = new Function(harness)();
+const { normalizeDigits, prepareScanText, luhnValid, ipv4Valid, ipv6Valid, clearFakeCache, fakeValue, buildPatterns, findHits, setPatterns, getFakeCacheSize } = new Function(harness)();
 
 // ------------------------------------------------------------ tiny runner ----
 let passed = 0;
@@ -538,7 +540,7 @@ section("findHits: overlap merging & priority");
     const o3 = findAll("Bearer 12345678901234567890@example.com");
     check("overlap merge: Bearer + email merges full span with apiKey priority",
         o3.length === 1 && o3[0].kind === "apiKey" && o3[0].value === "Bearer 12345678901234567890@example.com");
-    const o4 = findAll("contact alice@example.com", { ...ALL_ON, customWords: ["contact al"] });
+    const o4 = findAll("contact alice@example.com", { ...ALL_ON, customWords: ["contact alice"] });
     check("overlap merge: customWord + email merges full span with email priority",
         o4.length === 1 && o4[0].kind === "email" && o4[0].value === "contact alice@example.com");
     const acmeTok = ["Acme", "sk", "proj1234567890abcdef"].join("-");
@@ -609,7 +611,8 @@ check("customWords: rejects >128-char and 13,000-char words while accepting 128-
     const pats = buildPatterns({ ...customProfile, customWords: [w128, w129, w13k, "!!!"] });
     const hits = findAll(`user@example.com ${w128} ${w13k}`, { ...ALL_ON, customWords: [w128, w129, w13k, "!!!"] });
     return pats.length === 1 &&
-        pats[0].regex.source === w128 &&
+        pats[0].regex.source.includes(w128) &&
+        !pats[0].regex.source.includes("|") &&
         hits.some((h) => h.kind === "email" && h.value === "user@example.com") &&
         hits.some((h) => h.kind === "custom" && h.value === w128) &&
         !hits.some((h) => h.value === w13k);
@@ -812,6 +815,138 @@ section("ReDoS & bulk log fail-closed checks");
     check("bulk log: 250 timestamps + 250 emails + trailing IPv6 masks all 251 secrets",
         bulkHits.filter((h) => h.kind === "email").length === 250 &&
         bulkHits.filter((h) => h.kind === "ip").length === 1);
+}
+
+section("Batch 2: detector accuracy, bidi/NFC offset mapping, boundaries, and fake JWT");
+{
+    // 1. Payment cards: 4242, 5454, 13-digit Visa, 19-digit UnionPay, and false-positive guards
+    for (const c of [
+        "4242 4242 4242 4242",
+        "4242-4242-4242-4242",
+        "4242424242424242",
+        "5454 5454 5454 5454",
+        "4111 1111 11119",
+        "4111-1111-11119",
+        "6221 2600 0000 0000 126",
+    ]) {
+        check(`Batch 2 card positive: ${c}`, findAll(c).some((h) => h.kind === "card" && h.value === c));
+    }
+    for (const c of [
+        "0000 0000 0000 0000",
+        "1111 1111 1111 1111",
+        "1004 1005 1006 1007",
+        "2024 2025 2026 2027",
+        "2001 2015 2067 2089",
+        "4111 1111 1111 1111 1234",
+    ]) {
+        check(`Batch 2 card negative: ${c}`, !matchesKind(c, "card"));
+    }
+
+    // 2. IPv4 trailing sentence period
+    check("Batch 2 IPv4 trailing sentence period: 'Your IP is 203.0.113.45.'",
+        findAll("Your IP is 203.0.113.45.").some((h) => h.kind === "ip" && h.value === "203.0.113.45"));
+    check("Batch 2 IPv4 trailing sentence period: 'host 192.168.1.1.'",
+        findAll("host 192.168.1.1.").some((h) => h.kind === "ip" && h.value === "192.168.1.1"));
+    check("Batch 2 IPv4 still rejects OIDs and 1.2.3.4.foo",
+        !matchesKind("1.2.3.4.5", "ip") &&
+        !matchesKind("1.3.6.1.2.1.1.1.0", "ip") &&
+        !matchesKind("1.2.3.4.foo", "ip"));
+
+    // 3. Secret assignments: .env empty line, Python subscripts, key names, Authorization: Basic, &, passphrases
+    check("Batch 2 .env empty assignment does not bleed across newline",
+        findAll("S3_BUCKET_NAME=\nAWS_REGION=us-east-1").length === 0);
+    for (const [label, line, exp] of [
+        ["Python subscript double quotes", 'os.environ["API_SECRET"] = "super_secret_value_123"', "super_secret_value_123"],
+        ["Python subscript single quotes", "config['DB_PASSWORD'] = 'my_db_pass_123'", "my_db_pass_123"],
+        ["SIGNING_KEY", "SIGNING_KEY=sig_prod_secret_987654", "sig_prod_secret_987654"],
+        ["ENCRYPTION_KEY", "ENCRYPTION_KEY=enc_prod_secret_987654", "enc_prod_secret_987654"],
+        ["MASTER_KEY", "MASTER_KEY=mst_prod_secret_987654", "mst_prod_secret_987654"],
+        ["camelCase signingKey", "signingKey: my_signing_key_1234", "my_signing_key_1234"],
+        ["camelCase encryptionKey", "encryptionKey=my_encrypt_key_1234", "my_encrypt_key_1234"],
+        ["camelCase masterKey", 'masterKey="my_master_key_1234"', "my_master_key_1234"],
+        ["Authorization: Basic", "Authorization: Basic dXNlcjpwYXNzMTIzNDU=", "dXNlcjpwYXNzMTIzNDU="],
+        ["Unquoted colon password with &", "password: Tr0ub4dor&3x", "Tr0ub4dor&3x"],
+        ["Unquoted = password with &", "DB_PASSWORD=Tr0ub4dor&3x", "Tr0ub4dor&3x"],
+        ["Quoted passphrase", 'export DB_PASSWORD="correct horse battery staple"', "correct horse battery staple"],
+    ]) {
+        const hs = findAll(line);
+        check(`Batch 2 secret: ${label}`, hs.some((h) => h.kind === "apiKey" && h.value === exp));
+    }
+    const qAmp = findAll("https://app.example/cb?token=abcdef123456&next=/home");
+    check("Batch 2 URL query param with & still masks only token value",
+        qAmp.length === 1 && qAmp[0].kind === "apiKey" && qAmp[0].value === "abcdef123456");
+
+    // 4. Invisible bidi / zero-width chars + NFD normalization with exact UTF-16 offset mapping
+    const bidiCases = [
+        ["phone", "prefix ", "+20 114 \u200F 382 \u200F 0722", " suffix"],
+        ["card", "card ", "4111 \u200F 1111 \u200F 1111 \u200F 1111", " end"],
+        ["email", "mail ", "user@exa\u200Fmple.com", " ok"],
+        ["phone", "wa ", "+2011\u200B43820722", "!"],
+    ];
+    for (const [kind, pre, secret, post] of bidiCases) {
+        const full = `${pre}${secret}${post}`;
+        const hs = findAll(full);
+        check(`Batch 2 bidi/ZWSP exact offset mapping (${kind})`,
+            hs.some((h) => h.kind === kind && h.start === pre.length && h.end === pre.length + secret.length && h.value === secret));
+    }
+    const nfdAr = "prefix \u0627\u0654\u062D\u0645\u062F suffix"; // decomposed أحمد
+    const nfdHits = findAll(nfdAr, { ...ALL_ON, customWords: ["\u0623\u062D\u0645\u062F"] });
+    check("Batch 2 NFD Arabic text matches NFC custom word with exact UTF-16 offsets",
+        nfdHits.length === 1 && nfdHits[0].kind === "custom" && nfdHits[0].value === "\u0627\u0654\u062D\u0645\u062F");
+    const fastCheck = prepareScanText("plain ascii text 12345");
+    check("Batch 2 prepareScanText fast-path returns zero-allocation null maps for ASCII",
+        fastCheck.text === "plain ascii text 12345" && fastCheck.startMap === null && fastCheck.endMap === null);
+
+    // 5. Unicode-aware word boundaries for custom words
+    const cwProf = {
+        ...ALL_ON,
+        patterns: { apiKey: false, email: false, phone: false, ip: false, card: false },
+        customWords: ["AcmeCorp", "C++", "شركة النور", "cafe\u0301"],
+    };
+    check("Batch 2 custom word boundary: AcmeCorp matches AcmeCorp/acmecorp, NOT AcmeCorporation",
+        matchesKind("welcome AcmeCorp", "custom", cwProf) &&
+        matchesKind("welcome acmecorp", "custom", cwProf) &&
+        !matchesKind("welcome AcmeCorporation", "custom", cwProf));
+    check("Batch 2 custom word boundary: C++, Arabic, and NFC-normalized accented word match",
+        matchesKind("use C++ daily", "custom", cwProf) &&
+        matchesKind("تقرير شركة النور اليوم", "custom", cwProf) &&
+        matchesKind("visit caf\u00E9 now", "custom", cwProf));
+
+    // 6. Phone edge cases & bare 12-digit rejection
+    for (const ph of ["+971 501234567", "+55 (18) 867 317484", "+49/30/12345678"]) {
+        check(`Batch 2 phone intl: ${ph}`, findAll(ph).some((h) => h.kind === "phone" && h.value === ph));
+    }
+    check("Batch 2 phone rejects bare 12-digit non-0-leading ID (411111111111)",
+        !matchesKind("411111111111", "phone"));
+
+    // 7. Fake JWT preserves dot positions and total length
+    const jws = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0", "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk"].join(".");
+    const jwe = ["eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0", "", "Z_12345678", "abcdefghij", "klmnopqrst"].join(".");
+    const fakeJws = fakeValue("apiKey", jws);
+    const fakeJwe = fakeValue("apiKey", jwe);
+    const dotIdx = (s) => [...s].map((c, i) => (c === "." ? i : -1)).filter((i) => i >= 0).join(",");
+    check("Batch 2 fakeValue JWT preserves dot positions and length",
+        fakeJws.length === jws.length && dotIdx(fakeJws) === dotIdx(jws) && fakeJws.startsWith("eyJ") &&
+        fakeJwe.length === jwe.length && dotIdx(fakeJwe) === dotIdx(jwe) && fakeJwe.startsWith("eyJ") &&
+        !fakeJws.includes("Gci") && !fakeJwe.includes("Gci"));
+
+    // 8. ReDoS linearity on Batch 2 patterns (20k-40k)
+    setPatterns(buildPatterns(ALL_ON));
+    const advBasic = "Authorization: Basic ".repeat(1000) + "!!!!";
+    const advEnvAmp = "DB_PASSWORD=a&b&c&d&".repeat(1200) + " ";
+    const advBidi = ("1\u200F ").repeat(10000);
+    findHits(advBasic.slice(0, 500));
+    const tB = performance.now();
+    findHits(advBasic);
+    const dtB = performance.now() - tB;
+    const tE = performance.now();
+    findHits(advEnvAmp);
+    const dtE = performance.now() - tE;
+    const tBi = performance.now();
+    findHits(advBidi);
+    const dtBi = performance.now() - tBi;
+    check(`Batch 2 ReDoS: 20k Basic/env-&/bidi complete < 15 ms (${dtB.toFixed(2)}/${dtE.toFixed(2)}/${dtBi.toFixed(2)} ms)`,
+        dtB < 15 && dtE < 15 && dtBi < 15);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

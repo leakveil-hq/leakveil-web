@@ -550,9 +550,11 @@ async function main() {
         check("readonly textarea masked visually, .value untouched",
             taRo.classList.contains(cls.mask) && taRo.classList.contains(cls.solid) &&
             taRo.value === "user@example.com");
-        check("editable and disabled inputs remain untouched",
+        check("editable input remains untouched, disabled input masked visually (.value untouched)",
             !d.getElementById("ed").classList.contains(cls.mask) &&
-            !d.getElementById("dis").classList.contains(cls.mask));
+            d.getElementById("dis").classList.contains(cls.mask) &&
+            d.getElementById("dis").classList.contains(cls.solid) &&
+            d.getElementById("dis").value === FAKE_STRIPE_KEY);
         await changeSettings(pg, settingsOf(profile({ enabled: false })));
         check("readonly inputs clean up on disable without removing element",
             !!d.getElementById("ro") && !ro.classList.contains(cls.mask) && send(pg, { type: "leakveil:getState" }).masked === 0);
@@ -945,8 +947,11 @@ async function main() {
             !d.getElementById("pw").textContent.includes("Pass") &&
             !d.getElementById("pw").textContent.includes("!@#$") &&
             findMaskSpans(d.getElementById("pw"), d).length === 2);
-        check("bulk <pre> with 250 timestamps masks all 250 emails + trailing IPv6",
-            findMaskSpans(d.getElementById("bulk"), d).length === 251);
+        check("bulk <pre> with 250 timestamps masks all 250 emails + trailing IPv6 via collapsed span",
+            findMaskSpans(d.getElementById("bulk"), d).length === 1 &&
+            findMaskSpans(d.getElementById("bulk"), d)[0].textContent.split("\n").length === 251 &&
+            !d.getElementById("bulk").textContent.includes("user0@example.com") &&
+            !d.getElementById("bulk").textContent.includes("2001:0db8:85a3:0000:0000:8a2e:0370:7334"));
         check("Retina asset icon@2x.png and UI JSON prose stay unmasked",
             findMaskSpans(d.getElementById("benign"), d).length === 0);
         const stBefore = send(pg, { type: "leakveil:getState" });
@@ -954,8 +959,8 @@ async function main() {
         img.dispatchEvent(trusted(new pg.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
         send(pg, { type: "leakveil:contextBlur" });
         const stAfter = send(pg, { type: "leakveil:getState" });
-        check("manual contextBlur increments countLiveMasks() / getState().masked",
-            stAfter.masked === stBefore.masked + 1);
+        check("manual contextBlur increments countLiveMasks() / getState().masked (including 251 collapsed hits)",
+            stBefore.masked === 253 && stAfter.masked === stBefore.masked + 1);
         const dynRo = d.getElementById("dynRo");
         dynRo.setAttribute("readonly", "");
         await sleep(140);
@@ -1137,6 +1142,7 @@ async function main() {
             `<input id="roJs" readonly value="" />` +
             `<input id="roPw" type="password" readonly value="${FAKE_STRIPE_KEY}" />` +
             `<input id="roDis" readonly disabled value="user@example.com" />` +
+            `<input id="disOnly" disabled value="user@example.com" />` +
             `<input id="roRev" readonly value="user@example.com" />` +
             `<textarea id="taClr" readonly>user@example.com</textarea>` +
             `<div id="ceBox"><p>ce@example.com</p></div>`,
@@ -1147,6 +1153,7 @@ async function main() {
         const roJs = d.getElementById("roJs");
         const roPw = d.getElementById("roPw");
         const roDis = d.getElementById("roDis");
+        const disOnly = d.getElementById("disOnly");
         const roRev = d.getElementById("roRev");
         const taClr = d.getElementById("taClr");
         const ceBox = d.getElementById("ceBox");
@@ -1163,14 +1170,15 @@ async function main() {
         check("readonly input: type=password -> text masks immediately",
             roPw.classList.contains(cls.mask));
 
-        check("readonly input: disabled initially unmasked", !roDis.classList.contains(cls.mask));
-        roDis.removeAttribute("disabled");
+        check("readonly + disabled input is masked initially", roDis.classList.contains(cls.mask));
+        check("disabled-only input is masked initially", disOnly.classList.contains(cls.mask));
+        disOnly.removeAttribute("disabled");
         await sleep(120);
-        const maskedOnEnable = roDis.classList.contains(cls.mask);
-        roDis.setAttribute("disabled", "");
+        const unmaskedOnEnable = !disOnly.classList.contains(cls.mask);
+        disOnly.setAttribute("disabled", "");
         await sleep(120);
-        check("readonly input: removing/adding disabled toggles masking",
-            maskedOnEnable && !roDis.classList.contains(cls.mask));
+        check("disabled-only input: removing/adding disabled toggles masking",
+            unmaskedOnEnable && disOnly.classList.contains(cls.mask));
 
         roRev.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
         check("readonly input: Alt+Click reveals", !roRev.classList.contains(cls.mask));
@@ -1989,6 +1997,257 @@ async function main() {
         ].join("\n");
         check("zero-secret-leak: zero original secret substrings in storage, sendMessage payloads, or console",
             secrets.every((s) => !blob.includes(s)));
+        pg.dom.window.close();
+    }
+
+    // 51. Batch 2: label absorption prevention without breaking genuine split secrets
+    {
+        const pg = makePage(
+            `<p id="lbl1"><span>Email</span><span>sarah.chen@example.com</span></p>` +
+            `<p id="lbl2"><span>E-mail</span><span>sarah.chen@example.com</span></p>` +
+            `<p id="lbl3"><span>Mail</span><span>sarah@example.com</span></p>` +
+            `<p id="lbl4"><span>Contact</span><span>sarah@example.com</span></p>` +
+            `<p id="lbl5"><span>Send to</span><span>sarah@example.com</span></p>` +
+            `<p id="lbl6"><span>Call 1</span><span>212-555-0100</span></p>` +
+            `<p id="lbl7"><span>Server 1</span><span>92.0.2.45</span></p>` +
+            `<div id="lblFlex" style="display:flex"><span>Email</span><span>flex@example.com</span></div>` +
+            `<p id="lblIb"><span style="display:inline-block">Email</span><span style="display:inline-block">ib@example.com</span></p>` +
+            `<p id="splitKey"><span>sk_test_</span><span>4eC39HqLyjWDarjtT1zdp7dc</span></p>` +
+            `<p id="splitEmail"><span>sarah</span><span>@example.com</span></p>` +
+            `<p id="splitIp"><span>192.</span><span>0.2.45</span></p>`,
+        );
+        await sleep(120);
+        const d = pg.window.document;
+        for (const [id, lbl, secret] of [
+            ["lbl1", "Email", "sarah.chen@example.com"],
+            ["lbl2", "E-mail", "sarah.chen@example.com"],
+            ["lbl3", "Mail", "sarah@example.com"],
+            ["lbl4", "Contact", "sarah@example.com"],
+            ["lbl5", "Send to", "sarah@example.com"],
+            ["lbl6", "Call 1", "212-555-0100"],
+            ["lbl7", "Server 1", "92.0.2.45"],
+            ["lblFlex", "Email", "flex@example.com"],
+            ["lblIb", "Email", "ib@example.com"],
+        ]) {
+            const el = d.getElementById(id);
+            check(`label absorption (${id}): '${lbl}' stays unmasked while '${secret}' is masked`,
+                el.textContent.includes(lbl) && !el.textContent.includes(secret) &&
+                findMaskSpans(el, d).length === 1);
+        }
+        check("genuine split secret (sk_test_ + body) still merges and masks",
+            findMaskSpans(d.getElementById("splitKey"), d).length === 2 &&
+            !d.getElementById("splitKey").textContent.includes("sk_test_") &&
+            !d.getElementById("splitKey").textContent.includes("4eC39"));
+        check("genuine split email (sarah + @example.com) still merges and masks",
+            findMaskSpans(d.getElementById("splitEmail"), d).length === 2 &&
+            !d.getElementById("splitEmail").textContent.includes("sarah") &&
+            !d.getElementById("splitEmail").textContent.includes("@example.com"));
+        check("genuine split IP (192. + 0.2.45) still merges and masks",
+            findMaskSpans(d.getElementById("splitIp"), d).length === 2 &&
+            !d.getElementById("splitIp").textContent.includes("192.") &&
+            !d.getElementById("splitIp").textContent.includes("0.2.45"));
+        pg.dom.window.close();
+    }
+
+    // 52. Batch 2: disabled inputs/textareas & sensitive HTML attributes + mailto
+    {
+        const pg = makePage(
+            `<input id="disIn" disabled value="${FAKE_STRIPE_KEY}" />` +
+            `<input id="roDisIn" readonly disabled value="user@example.com" />` +
+            `<textarea id="disTa" disabled>user@example.com</textarea>` +
+            `<input id="disPw" type="password" disabled value="user@example.com" />` +
+            `<input id="disHid" type="hidden" disabled value="user@example.com" />` +
+            `<input id="roTitle" readonly value="a@b.co" title="Email: ro@example.com" placeholder="hint: ph@example.com" />` +
+            `<img id="attrImg" alt="Owner alt@example.com" title="Tip tip@example.com" />` +
+            `<button id="attrBtn" aria-label="Call +44 7700 900123">Go</button>` +
+            `<a id="mailLink" href="mailto:secret@example.com?subject=hi" title="Mail secret@example.com">Contact</a>`,
+        );
+        await sleep(120);
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        check("disabled input, readonly+disabled input, and disabled textarea masked without mutating .value",
+            d.getElementById("disIn").classList.contains(cls.mask) && d.getElementById("disIn").value === FAKE_STRIPE_KEY &&
+            d.getElementById("roDisIn").classList.contains(cls.mask) && d.getElementById("roDisIn").value === "user@example.com" &&
+            d.getElementById("disTa").classList.contains(cls.mask) && d.getElementById("disTa").value === "user@example.com");
+        check("disabled password and hidden inputs stay unmasked",
+            !d.getElementById("disPw").classList.contains(cls.mask) &&
+            !d.getElementById("disHid").classList.contains(cls.mask));
+        const roTitle = d.getElementById("roTitle");
+        const attrImg = d.getElementById("attrImg");
+        const attrBtn = d.getElementById("attrBtn");
+        const mailLink = d.getElementById("mailLink");
+        check("sensitive attributes (title, alt, placeholder, aria-label, mailto href) redacted",
+            !roTitle.getAttribute("title").includes("ro@example.com") &&
+            roTitle.getAttribute("title").startsWith("Email: ") &&
+            !roTitle.getAttribute("placeholder").includes("ph@example.com") &&
+            !attrImg.getAttribute("alt").includes("alt@example.com") &&
+            !attrImg.getAttribute("title").includes("tip@example.com") &&
+            !attrBtn.getAttribute("aria-label").includes("7700") &&
+            mailLink.getAttribute("href") === "mailto:redacted@invalid" &&
+            !mailLink.getAttribute("title").includes("secret@example.com"));
+
+        // Alt+Click on mailto <a> and readonly input temporarily restores redacted attrs, second Alt+Click re-redacts
+        mailLink.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        roTitle.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("Alt+Click temporarily restores mailto href and input title",
+            mailLink.getAttribute("href") === "mailto:secret@example.com?subject=hi" &&
+            mailLink.getAttribute("title") === "Mail secret@example.com" &&
+            roTitle.getAttribute("title") === "Email: ro@example.com");
+        mailLink.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        roTitle.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("second Alt+Click re-redacts mailto href and input title",
+            mailLink.getAttribute("href") === "mailto:redacted@invalid" &&
+            !roTitle.getAttribute("title").includes("ro@example.com"));
+
+        // Mode switch to fake replaces redacted attributes with fake values
+        await changeSettings(pg, settingsOf(profile({ mode: "fake" })));
+        check("fake mode redacts alt/aria-label with deterministic fake values",
+            /@example\.com/.test(attrImg.getAttribute("alt")) && !attrImg.getAttribute("alt").includes("alt@example.com") &&
+            attrBtn.getAttribute("aria-label").includes("+1 555"));
+
+        // Disable restores all original attributes cleanly
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("disable restores all original attribute values and mailto href",
+            roTitle.getAttribute("title") === "Email: ro@example.com" &&
+            roTitle.getAttribute("placeholder") === "hint: ph@example.com" &&
+            attrImg.getAttribute("alt") === "Owner alt@example.com" &&
+            attrImg.getAttribute("title") === "Tip tip@example.com" &&
+            attrBtn.getAttribute("aria-label") === "Call +44 7700 900123" &&
+            mailLink.getAttribute("href") === "mailto:secret@example.com?subject=hi" &&
+            mailLink.getAttribute("title") === "Mail secret@example.com");
+        pg.dom.window.close();
+    }
+
+    // 53. Batch 2: Escape re-hides peeked items; panic activation/dismissal clears peeked items
+    {
+        const pg = makePage(`<p id="pkP">peek@example.com</p><a id="pkA" href="mailto:link@example.com">Link</a>`);
+        await sleep(100);
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        const sp = findMaskSpans(d.getElementById("pkP"), d)[0];
+        const lnk = d.getElementById("pkA");
+
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        lnk.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("peek setup: span and mailto link revealed",
+            !sp.classList.contains(cls.mask) && sp.textContent === "peek@example.com" &&
+            lnk.getAttribute("href") === "mailto:link@example.com");
+
+        d.dispatchEvent(trusted(new pg.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+        await sleep(30);
+        check("Escape re-hides all peeked items (span and mailto link)",
+            sp.classList.contains(cls.mask) && !sp.textContent.includes("peek@example.com") &&
+            lnk.getAttribute("href") === "mailto:redacted@invalid");
+
+        // Re-peek, activate panic, dismiss panic -> peeked items stay hidden
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("re-peek setup: span revealed before panic", !sp.classList.contains(cls.mask));
+        send(pg, { type: "leakveil:panic", state: true });
+        check("panic activation re-hides peeked item", sp.classList.contains(cls.mask));
+        send(pg, { type: "leakveil:panic", state: false });
+        check("panic dismissal keeps previously peeked item hidden",
+            sp.classList.contains(cls.mask) && !d.body.textContent.includes("peek@example.com"));
+        pg.dom.window.close();
+    }
+
+    // 54. Batch 2: late-attached open ShadowRoot discovered via post-load catch-up (no 30s sweep)
+    {
+        const pg = makePage(`<div id="lateHost"></div>`);
+        await sleep(100);
+        const d = pg.window.document;
+        const host = d.getElementById("lateHost");
+        const sr = host.attachShadow({ mode: "open" });
+        const p = d.createElement("p");
+        p.textContent = "late-shadow@example.com";
+        sr.appendChild(p);
+        // Wait for scheduled 500ms catch-up check (not 30s sweep)
+        await sleep(600);
+        check("late attachShadow discovered, styled, and masked via post-load catch-up",
+            !!getInjectedStyle(sr) &&
+            findMaskSpans(sr, d).length === 1 &&
+            !sr.textContent.includes("late-shadow@example.com"));
+        // Verify ShadowRoot MutationObserver is attached (subsequent mutation inside sr is masked)
+        const p2 = d.createElement("p");
+        p2.textContent = "later-mut@example.com";
+        sr.appendChild(p2);
+        await sleep(100);
+        check("late attachShadow observer masks subsequent mutations inside ShadowRoot",
+            findMaskSpans(sr, d).length === 2 &&
+            !sr.textContent.includes("later-mut@example.com"));
+        pg.dom.window.close();
+    }
+
+    // 55. Batch 2: giant text node (12,000 unique emails) zero-tail collapse & exact restore
+    {
+        const bigEmails = Array.from({ length: 12000 }, (_, i) => `u${i}@example.com`).join(" ");
+        const pg = makePage(`<pre id="giant"></pre>`, {
+            setupWindow: () => {},
+        });
+        await sleep(60);
+        const d = pg.window.document;
+        const pre = d.getElementById("giant");
+        pre.textContent = bigEmails;
+        await sleep(250);
+        const spans = findMaskSpans(pre, d);
+        const txt = pre.textContent;
+        const st = send(pg, { type: "leakveil:getState" });
+        check("giant 12,000-email node: collapsed to 1 span with ZERO tail exposure",
+            spans.length === 1 &&
+            !txt.includes("u0@example.com") &&
+            !txt.includes("u9999@example.com") &&
+            !txt.includes("u10000@example.com") &&
+            !txt.includes("u11999@example.com") &&
+            st?.masked === 12000);
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("giant 12,000-email node: disable restores full exact original text",
+            pre.textContent === bigEmails && findMaskSpans(pre, d).length === 0);
+        pg.dom.window.close();
+    }
+
+    // 56. Batch 2: pixelate canvas cap (MAX_PIXELATE_CANVASES = 300) fails closed to solid
+    {
+        const manyP = Array.from({ length: 320 }, (_, i) => `<p>cap${i}@example.com</p>`).join("");
+        const rafCallbacks = [];
+        const pg = makePage(manyP, {
+            settings: settingsOf(profile({ mode: "pixelate" })),
+            setupWindow: (win) => {
+                win.requestAnimationFrame = (cb) => {
+                    rafCallbacks.push(cb);
+                    return rafCallbacks.length;
+                };
+                win.cancelAnimationFrame = () => {};
+                win.HTMLCanvasElement.prototype.getContext = function (type) {
+                    if (type !== "2d") return null;
+                    return {
+                        font: "", fillStyle: "#000", direction: "ltr", textAlign: "start",
+                        textBaseline: "alphabetic", imageSmoothingEnabled: true,
+                        measureText: (t) => ({ width: (t || "").length * 8 }),
+                        fillRect: () => {}, fillText: () => {}, clearRect: () => {}, drawImage: () => {},
+                    };
+                };
+            },
+        });
+        for (let iter = 0; iter < 50 && (rafCallbacks.length > 0 || findMaskSpans(pg.window.document).length < 320); iter++) {
+            while (rafCallbacks.length) {
+                const cb = rafCallbacks.shift();
+                cb(16);
+            }
+            await sleep(20);
+        }
+        while (rafCallbacks.length) {
+            const cb = rafCallbacks.shift();
+            cb(16);
+        }
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        const spans = findMaskSpans(d);
+        const canvasSpans = spans.filter((s) => s.classList.contains(cls.pixelate) && s.querySelector("canvas"));
+        const solidSpans = spans.filter((s) => s.classList.contains(cls.solid) && !s.querySelector("canvas"));
+        check("pixelate canvas cap (320 secrets): <= 300 canvases created, remainder fail closed to solid, 0 cleartext leaked",
+            spans.length === 320 &&
+            canvasSpans.length === 300 &&
+            solidSpans.length === 20 &&
+            !d.body.textContent.includes("@example.com"));
         pg.dom.window.close();
     }
 
