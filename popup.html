@@ -17,7 +17,7 @@
     padding: 10px 12px; border-bottom: 1px solid #21262d;
   }
   header img { width: 20px; height: 20px; flex-shrink: 0; }
-  .brand { font-size: 14px; font-weight: 600; color: #f0f4f8; }
+  .brand { font-size: 14px; font-weight: 600; color: #f0f4f8; margin: 0; line-height: inherit; }
   .brand-accent { color: #14b8a6; font-weight: 700; }
   .brand-sub { color: #9da7b3; font-weight: 400; font-size: 12px; }
   .row { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; gap: 8px; }
@@ -87,9 +87,10 @@
 <body>
   <header>
     <img src="icons/icon48.png" alt="" width="20" height="20" />
-    <b class="brand">Leak<span class="brand-accent">Veil</span> <span class="brand-sub">Web</span></b>
+    <h1 class="brand">Leak<span class="brand-accent">Veil</span> <span class="brand-sub">Web</span></h1>
   </header>
 
+  <main>
   <div class="row">
     <label for="enabled">Masking on this profile</label>
     <span class="switch">
@@ -131,6 +132,7 @@
 
   <div class="stats" id="stats" role="status" aria-live="polite" aria-atomic="true">Checking page…</div>
   <div class="hint" id="hint">Panic: <span id="panicShortcut"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd></span> · Peek: <kbd id="peekKey">Alt</kbd>+<kbd>Click</kbd>. Right-click any element to blur. 100% local.</div>
+  </main>
 
   <script src="popup.js"></script>
 </body>

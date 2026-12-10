@@ -741,7 +741,7 @@ async function ready(window) {
             /\.site-origin\s*\{[^}]*direction:\s*ltr;\s*unicode-bidi:\s*isolate;/.test(html) &&
             contrastRatio("#f0b429", "#0d1117") >= 4.5 &&
             contrastRatio("#9da7b3", "#0d1117") >= 4.5 &&
-            d.querySelector("footer.legal-footer")?.textContent === "LeakVeil Web v1.0.1 · GNU GPL-3.0-only · 100% local");
+            d.querySelector("footer.legal-footer")?.textContent === "LeakVeil Web v1.0.2 · GNU GPL-3.0-only · 100% local");
         check("no VirtualConsole errors (test 12)", vcErrors.length === 0);
     }
     finally { dom.window.close(); }

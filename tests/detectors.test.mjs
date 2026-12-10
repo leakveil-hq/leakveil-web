@@ -995,5 +995,55 @@ section("Batch 3: priority tie-breaking and exact ipv4Valid / luhnValid boundari
         phoneVsCustom.length === 1 && phoneVsCustom[0].kind === "phone");
 }
 
+section("v1.0.2: soft hyphen, bidi isolate boundaries, Unicode email local parts, Postgres userinfo, and 13-digit grouped cards");
+{
+    setPatterns(buildPatterns(ALL_ON));
+
+    // Soft hyphen U+00AD in email
+    const softEmail = "john.doe@exam\u00ADple.com";
+    const softHits = findAll(`mail ${softEmail} ok`);
+    check("v1.0.2 email soft hyphen U+00AD strips and masks full 21-char email",
+        softHits.length === 1 && softHits[0].kind === "email" && softHits[0].value === softEmail);
+
+    // Bidi isolate / directional marks isolate adjacent ASCII tokens
+    const isoText = "x\u2066john.doe@example.com\u2069y";
+    const isoHits = findAll(isoText);
+    check("v1.0.2 bidi isolates U+2066..U+2069 never swallow adjacent x/y",
+        isoHits.length === 1 && isoHits[0].kind === "email" &&
+        isoHits[0].value === "john.doe@example.com" &&
+        isoHits[0].start === 2 && isoHits[0].end === 22);
+
+    const embText = "x\u202Ajohn.doe@example.com\u202Cy";
+    const embHits = findAll(embText);
+    check("v1.0.2 directional marks U+202A..U+202E never swallow adjacent x/y",
+        embHits.length === 1 && embHits[0].kind === "email" &&
+        embHits[0].value === "john.doe@example.com" &&
+        embHits[0].start === 2 && embHits[0].end === 22);
+
+    // NFC and NFD Unicode email local parts
+    for (const uEmail of ["j\u00F6hn@example.com", "jo\u0308hn@example.com", "joh\u0308n@example.com"]) {
+        const hs = findAll(`mail ${uEmail} ok`);
+        check(`v1.0.2 Unicode email local part masked completely: ${JSON.stringify(uEmail)}`,
+            hs.length === 1 && hs[0].kind === "email" && hs[0].value === uEmail);
+    }
+    check("v1.0.2 Arabic/RTL prose produces zero email false positives",
+        !matchesKind("مرحبا بكم في صفحة الاختبار العربية من دون بريد إلكتروني", "email") &&
+        findAll("البريد: john@example.com شكرا").every((h) => h.kind === "email" && h.value === "john@example.com"));
+
+    // Passwordless Postgres userinfo URL is not misclassified as email
+    check("v1.0.2 passwordless postgres://app@db.example.com/mydb produces 0 hits",
+        findAll("postgres://app@db.example.com/mydb").length === 0);
+    check("v1.0.2 postgres URL with password still matches as apiKey",
+        findAll(dbUrl("postgres", "user:pass", "db.example.com/mydb")).some((h) => h.kind === "apiKey"));
+    check("v1.0.2 postgres URL with query ?owner=admin@example.com still matches email",
+        findAll("postgres://db.internal:5432/app?owner=admin@example.com").some((h) => h.kind === "email" && h.value === "admin@example.com"));
+
+    // 13-digit grouped Visa cards (4-4-4-1)
+    check("v1.0.2 13-digit grouped Visa cards (space & dash) match when Luhn-valid",
+        findAll("4222 2222 2222 2").some((h) => h.kind === "card" && h.value === "4222 2222 2222 2") &&
+        findAll("4222-2222-2222-2").some((h) => h.kind === "card" && h.value === "4222-2222-2222-2") &&
+        !matchesKind("4222 2222 2222 3", "card"));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.error("Failures:", failures.join(" | ")); process.exit(1); }

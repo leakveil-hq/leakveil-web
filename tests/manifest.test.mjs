@@ -153,12 +153,12 @@ check("popup switches use <span class=\"switch\"> + role=\"switch\" + aria-hidde
     !popupHtml.includes('<label class="switch">'));
 // Phone detector must not treat bare long digit runs (>12, no +) as phones.
 check("phone validator caps bare runs at 12 digits", content.includes('d.length > 12 && !s.trim().startsWith("+")'));
-check("version is 1.0.1", manifest.version === "1.0.1" && pkg.version === "1.0.1");
+check("version is 1.0.2", manifest.version === "1.0.2" && pkg.version === "1.0.2");
 check("NOTICE.txt exists and contains GPL-3.0-only attribution", (() => {
     const noticeUrl = new URL("NOTICE.txt", root);
     if (!existsSync(noticeUrl)) return false;
     const notice = readFileSync(noticeUrl, "utf8");
-    return notice.includes("LeakVeil Web v1.0.1") &&
+    return notice.includes("LeakVeil Web v1.0.2") &&
         notice.includes("Copyright (C) 2026 LeakVeil contributors") &&
         notice.includes("GPL-3.0-only") &&
         notice.includes("LICENSE");
