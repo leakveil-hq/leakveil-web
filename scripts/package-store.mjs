@@ -23,6 +23,8 @@ const RUNTIME_ALLOWLIST = [
     "icons/icon16.png",
     "icons/icon48.png",
     "icons/icon128.png",
+    "LICENSE",
+    "NOTICE.txt",
 ];
 
 // Standard CRC-32 table (IEEE 802.3)

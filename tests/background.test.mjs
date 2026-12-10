@@ -6,8 +6,13 @@
  * Run: node tests/background.test.mjs
  */
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
-const src = readFileSync(new URL("../background.js", import.meta.url), "utf8");
+const BACKGROUND_JS_PATH = path.resolve(fileURLToPath(new URL("../background.js", import.meta.url)));
+const src = readFileSync(BACKGROUND_JS_PATH, "utf8");
+const bgScript = new vm.Script(src, { filename: BACKGROUND_JS_PATH });
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -56,6 +61,7 @@ function makeChrome(overrides = {}) {
         runtime: {
             id: overrides.runtimeId ?? "ext-test-id",
             lastError: null,
+            getURL: (p = "") => `chrome-extension://${overrides.runtimeId ?? "ext-test-id"}/${String(p).replace(/^\/+/, "")}`,
             onInstalled: { addListener: (fn) => (listeners.installed = fn) },
             onStartup: { addListener: (fn) => (listeners.startup = fn) },
             onMessage: { addListener: (fn) => (listeners.message = fn) },
@@ -115,6 +121,7 @@ function makeSessionChrome({
         runtime: {
             id: runtimeId,
             lastError: null,
+            getURL: (p = "") => `chrome-extension://${runtimeId}/${String(p).replace(/^\/+/, "")}`,
             onInstalled: { addListener: (fn) => (listeners.installed = fn) },
             onStartup: { addListener: (fn) => (listeners.startup = fn) },
             onMessage: { addListener: (fn) => (listeners.message = fn) },
@@ -160,8 +167,17 @@ function makeSessionChrome({
 }
 
 function load(chrome) {
-    const fn = new Function("chrome", src);
-    fn(chrome);
+    const context = vm.createContext({
+        chrome,
+        URL,
+        URLSearchParams,
+        console,
+        setTimeout,
+        clearTimeout,
+        queueMicrotask,
+        structuredClone,
+    });
+    bgScript.runInContext(context);
 }
 
 // --- panic hotkey & fallback ------------------------------------------------
@@ -306,8 +322,8 @@ function load(chrome) {
     await listeners.installed({ reason: "install" });
     const s = calls.stored?.["leakveil:settings"];
     check("install: seeds default settings", !!s && s.version === 1 && s.activeProfileId === "default");
-    check("install: default profile starts enabled in blur mode with all detectors on",
-        s?.profiles?.default?.enabled === true && s.profiles.default.mode === "blur"
+    check("install: default profile starts enabled in solid mode with all detectors on",
+        s?.profiles?.default?.enabled === true && s.profiles.default.mode === "solid"
         && Object.values(s.profiles.default.patterns).every(Boolean));
 }
 {
@@ -382,7 +398,7 @@ function load(chrome) {
 
     listeners.tabUpdated(10, { status: "loading" });
     let afterLoadResp;
-    listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id" }, (r) => { afterLoadResp = r; });
+    listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { afterLoadResp = r; });
     check("badge: tabs.onUpdated status=loading deletes entry (hasEntry=false)",
         afterLoadResp?.ok === true && afterLoadResp.hasEntry === false && afterLoadResp.total === 0);
 
@@ -402,7 +418,7 @@ function load(chrome) {
     // Count clamping (1e308 -> 1_000_000) & NaN -> 0
     listeners.message({ type: "leakveil:badgeUpdate", count: 1e308, sitePaused: false, appliedRevision: 7 }, { tab: { id: 10 }, frameId: 0 });
     let clampResp;
-    listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id" }, (r) => { clampResp = r; });
+    listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { clampResp = r; });
     check("badge: clamps 1e308 to 1_000_000 and tracks appliedRevision=7",
         clampResp?.ok === true && clampResp.total === 1_000_000 && clampResp.appliedRevision === 7);
 
@@ -449,16 +465,16 @@ function load(chrome) {
         sw2.badgeTexts.at(-1)?.text === "7");
 
     let tabCountResp;
-    const ret = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "ext-test-id" }, (r) => { tabCountResp = r; });
+    const ret = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { tabCountResp = r; });
     await tick();
     check("getTabBadgeCount: returns aggregated count=7, hasEntry=true, appliedRevision=4",
         ret === true && tabCountResp?.ok === true && tabCountResp.total === 7 &&
         tabCountResp.hasEntry === true && tabCountResp.appliedRevision === 4);
 
     let csTabCountResp, badTabIdResp, foreignExtResp;
-    const csRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { tab: { id: 77 }, frameId: 0 }, (r) => { csTabCountResp = r; });
-    const badRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: -1 }, { id: "ext-test-id" }, (r) => { badTabIdResp = r; });
-    const fRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "other-ext" }, (r) => { foreignExtResp = r; });
+    const csRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { tab: { id: 77 }, frameId: 0, url: "https://evil.example/page" }, (r) => { csTabCountResp = r; });
+    const badRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: -1 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { badTabIdResp = r; });
+    const fRet = sw2.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "other-ext", url: "chrome-extension://other-ext/popup.html" }, (r) => { foreignExtResp = r; });
     check("getTabBadgeCount: rejects content scripts, negative tabIds, and foreign extension ids",
         csRet === false && csTabCountResp?.ok === false &&
         badRet === false && badTabIdResp?.ok === false &&
@@ -580,8 +596,8 @@ function load(chrome) {
         sw.calls.sessionSets === 0 && sessionStore["leakveil:tabBadgeState"]["99"]?.frames?.["0"] === 4);
 
     let r99, r10;
-    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 99 }, { id: "ext-test-id" }, (r) => { r99 = r; });
-    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id" }, (r) => { r10 = r; });
+    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 99 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { r99 = r; });
+    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 10 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { r10 = r; });
     await tick();
     check("hydration retry: subsequent call retries session.get and preserves both tab 99 and in-memory tab 10",
         sw.calls.sessionGets === 2 &&
@@ -605,8 +621,8 @@ function load(chrome) {
     load(sw.chrome);
 
     let r77, r88;
-    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "ext-test-id" }, (r) => { r77 = r; });
-    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 88 }, { id: "ext-test-id" }, (r) => { r88 = r; });
+    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 77 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { r77 = r; });
+    sw.listeners.message({ type: "leakveil:getTabBadgeCount", tabId: 88 }, { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" }, (r) => { r88 = r; });
     await tick();
     check("hydration prune & validation: closed tab 88 pruned, invalid keys rejected, live tab 77 kept with enabled dropped",
         r77?.ok === true && r77.total === 3 &&
@@ -640,24 +656,52 @@ function load(chrome) {
     let csRmResp, protoRmResp;
     const csRmRet = sw.listeners.message(
         { type: "leakveil:removeClickblurSelector", origin: "https://full.example", selector: "#sel-0" },
-        { tab: { id: 1 }, frameId: 0 },
+        { id: "ext-test-id", tab: { id: 1 }, frameId: 0, url: "https://full.example/app" },
         (r) => { csRmResp = r; },
     );
     const protoRmRet = sw.listeners.message(
         { type: "leakveil:clearClickblurOrigin", origin: "__proto__" },
-        { id: "ext-test-id" },
+        { id: "ext-test-id", url: "chrome-extension://ext-test-id/options.html" },
         (r) => { protoRmResp = r; },
     );
-    check("extension-page clickblur IPC: rejects content-script senders and __proto__ origin",
+    check("extension-page clickblur IPC: rejects web-origin tab senders and __proto__ origin",
         csRmRet === false && csRmResp?.ok === false &&
         protoRmRet === false && protoRmResp?.ok === false);
 
+    // Reject missing url, about/data/blob/file schemes, and foreign extension id even if tab is undefined
+    const badSenders = [
+        { id: "ext-test-id" },
+        { id: "ext-test-id", tab: { id: 9 }, url: "http://example.test/options.html" },
+        { id: "ext-test-id", tab: { id: 9 }, url: "about:blank" },
+        { id: "ext-test-id", url: "data:text/html,hi" },
+        { id: "ext-test-id", url: "blob:https://example.test/123" },
+        { id: "ext-test-id", url: "file:///tmp/options.html" },
+        { id: "foreign-ext", url: "chrome-extension://ext-test-id/options.html" },
+    ];
+    check("isExtensionPageSender: strictly rejects missing url, non-extension schemes, web pages, and foreign sender.id",
+        badSenders.every((s) => {
+            let resp;
+            const r = sw.listeners.message(
+                { type: "leakveil:clearAllClickblur" },
+                s,
+                (res) => { resp = res; },
+            );
+            return r === false && resp?.ok === false;
+        }));
+
+    // options.html opened inside an extension tab (sender.tab defined) MUST succeed!
+    const optionsTabSender = {
+        id: "ext-test-id",
+        tab: { id: 99, url: "chrome-extension://ext-test-id/options.html" },
+        frameId: 0,
+        url: "chrome-extension://ext-test-id/options.html",
+    };
     const rmOneResp = await new Promise((res) => sw.listeners.message(
         { type: "leakveil:removeClickblurSelector", origin: "https://full.example", selector: "#sel-0" },
-        { id: "ext-test-id" },
+        optionsTabSender,
         res,
     ));
-    check("removeClickblurSelector: removes single selector from origin",
+    check("removeClickblurSelector: options.html tab sender succeeds and removes single selector",
         rmOneResp?.ok === true &&
         localStore["leakveil:clickblur"]["https://full.example"].length === 199 &&
         !localStore["leakveil:clickblur"]["https://full.example"].includes("#sel-0"));
@@ -677,21 +721,42 @@ function load(chrome) {
 
     const clrOriginResp = await new Promise((res) => sw.listeners.message(
         { type: "leakveil:clearClickblurOrigin", origin: "https://full.example" },
-        { id: "ext-test-id" },
+        optionsTabSender,
         res,
     ));
-    check("clearClickblurOrigin: deletes single origin cleanly",
+    check("clearClickblurOrigin: options.html tab sender deletes single origin cleanly",
         clrOriginResp?.ok === true &&
         !Object.prototype.hasOwnProperty.call(localStore["leakveil:clickblur"], "https://full.example") &&
         Object.keys(localStore["leakveil:clickblur"]).length === 499);
 
     const clrAllResp = await new Promise((res) => sw.listeners.message(
         { type: "leakveil:clearAllClickblur" },
-        { id: "ext-test-id" },
+        optionsTabSender,
         res,
     ));
-    check("clearAllClickblur: empties all origins",
+    check("clearAllClickblur: options.html tab sender empties all origins",
         clrAllResp?.ok === true && Object.keys(localStore["leakveil:clickblur"]).length === 0);
+
+    // Serialized JSON byte cap (2 MiB) enforcement
+    const longSel = "#x" + "a".repeat(500);
+    for (let i = 0; i < 30; i++) {
+        localStore["leakveil:clickblur"][`https://big${i}.example`] = Array.from({ length: 140 }, (_, j) => `${longSel}-${j}`);
+    }
+    const setsBeforeQuota = sw.calls.localSets;
+    const quotaResp = await new Promise((res) => sw.listeners.message(
+        { type: "leakveil:rememberClickblur", selector: `${longSel}-overflow` },
+        { tab: { id: 1 }, frameId: 0, origin: "https://big30.example" },
+        res,
+    ));
+    check("clickblur byte cap: >2 MiB payload returns { ok: false, reason: 'quota_limit' } without writing",
+        quotaResp?.ok === false && quotaResp.reason === "quota_limit" && sw.calls.localSets === setsBeforeQuota);
+    const shrinkResp = await new Promise((res) => sw.listeners.message(
+        { type: "leakveil:clearClickblurOrigin", origin: "https://big0.example" },
+        optionsTabSender,
+        res,
+    ));
+    check("clickblur byte cap: clearClickblurOrigin still succeeds when payload exceeds cap",
+        shrinkResp?.ok === true && !Object.prototype.hasOwnProperty.call(localStore["leakveil:clickblur"], "https://big0.example"));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -7,10 +7,15 @@
  * Run:  node tests/popup.test.mjs
  */
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { JSDOM, VirtualConsole } from "jsdom";
 
+const POPUP_JS_PATH = path.resolve(fileURLToPath(new URL("../popup.js", import.meta.url)));
 const html = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
-const src = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+const src = readFileSync(POPUP_JS_PATH, "utf8");
+const popupScript = new vm.Script(src, { filename: POPUP_JS_PATH });
 const SETTINGS_KEY = "leakveil:settings";
 
 let passed = 0;
@@ -79,7 +84,7 @@ function makePopup({
     if (navigatorPlatform) {
         Object.defineProperty(window.navigator, "platform", { value: navigatorPlatform, configurable: true });
     }
-    const store = { [SETTINGS_KEY]: structuredClone(settings) };
+    const store = settings == null ? {} : { [SETTINGS_KEY]: structuredClone(settings) };
     const sent = [];
     const msgListeners = [];
     const storageListeners = [];
@@ -134,7 +139,7 @@ function makePopup({
             },
         },
     };
-    window.eval(src);
+    popupScript.runInContext(dom.getInternalVMContext());
     return {
         dom,
         window,
@@ -631,6 +636,33 @@ async function ready(window) {
         contrastRatio("#636c76", "#161b22") >= 3.0 &&
         contrastRatio("#f0f4f8", "#636c76") >= 3.0 &&
         contrastRatio("#f0f4f8", "#0f766e") >= 3.0);
+}
+
+// --- 15. Fresh install defaults to solid mode & Batch 3 polish/RTL --------
+{
+    const { dom, window, vcErrors } = makePopup({ settings: null });
+    try {
+        await ready(window);
+        const d = window.document;
+        const modeOpts = Array.from(d.querySelectorAll("#mode option")).map((o) => ({ value: o.value, text: o.textContent }));
+        check("fresh install: popup #mode defaults to 'solid'",
+            d.getElementById("mode").value === "solid");
+        check("Batch 3 mode labels: Solid cover first without (recommended), other labels intact",
+            JSON.stringify(modeOpts) === JSON.stringify([
+                { value: "solid", text: "Solid cover" },
+                { value: "blur", text: "Blur (visual)" },
+                { value: "pixelate", text: "Pixelate (visual)" },
+                { value: "fake", text: "Fake text" },
+            ]) && !html.includes("(recommended)"));
+        check("Batch 3 RTL switch CSS: uses inset-inline-start and RTL translateX(-16px)",
+            html.includes("inset-inline-start: 3px;") &&
+            !/\.slider::before\s*\{[^}]*\bleft:\s*3px/.test(html) &&
+            html.includes('[dir="rtl"] .switch input:checked + .slider::before') &&
+            html.includes(":dir(rtl) .switch input:checked + .slider::before") &&
+            html.includes("transform: translateX(-16px);"));
+        check("no VirtualConsole errors (test 15)", vcErrors.length === 0);
+    }
+    finally { dom.window.close(); }
 }
 
 console.log(`popup.test.mjs: ${passed} passed, ${failed} failed`);
