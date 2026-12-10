@@ -10,6 +10,7 @@ let bootVeilPrevOpacity = "";
 let bootVeilPrevPriority = "";
 let bootVeilTimer = null;
 let bootVeilRootObserver = null;
+let bootVeilStartedAt = 0;
 let internalMutationDepth = 0;
 let contextInvalidated = false;
 function withInternalMutation(fn) {
@@ -70,6 +71,7 @@ function liftBootVeil() {
 function startBootVeil() {
     if (bootVeilLifted)
         return;
+    bootVeilStartedAt = nowMs();
     if (!isExtensionContextValid()) {
         liftBootVeil();
         return;
@@ -212,7 +214,7 @@ function prepareScanText(raw) {
     if (!/[^\x00-\x7F]/.test(str)) {
         return { text: str, startMap: null, endMap: null };
     }
-    const INVISIBLE_OR_DIGIT_RE = /[\u200B-\u200F\u061C\u2066-\u2069\uFEFF\u0660-\u0669\u06F0-\u06F9]/;
+    const INVISIBLE_OR_DIGIT_RE = /[\u00AD\u200B-\u200F\u061C\u202A-\u202E\u2066-\u2069\uFEFF\u0660-\u0669\u06F0-\u06F9]/;
     if (!INVISIBLE_OR_DIGIT_RE.test(str) && str.normalize("NFC") === str) {
         return { text: str, startMap: null, endMap: null };
     }
@@ -225,9 +227,30 @@ function prepareScanText(raw) {
     for (let i = 0; i < str.length; ) {
         const cp = str.codePointAt(i);
         const step = cp > 0xFFFF ? 2 : 1;
-        if (cp === 0xFEFF || cp === 0x061C ||
-            (cp >= 0x200B && cp <= 0x200F) ||
-            (cp >= 0x2066 && cp <= 0x2069)) {
+        if ((cp >= 0x2066 && cp <= 0x2069) || (cp >= 0x202A && cp <= 0x202E)) {
+            skippedInvisibleAfterSpace = false;
+            lastEmittedSpace = "";
+            outChars.push("\u001F");
+            sArr.push(i);
+            eArr.push(i + step);
+            i += step;
+            continue;
+        }
+        if (cp === 0x00AD || cp === 0xFEFF || cp === 0x061C || (cp >= 0x200B && cp <= 0x200F)) {
+            if (cp === 0x200E || cp === 0x200F || cp === 0x061C) {
+                const prevCh = outChars.length > 0 ? outChars[outChars.length - 1] : "";
+                const nextCh = i + step < str.length ? str[i + step] : "";
+                if ((/[\u0590-\u08FF]/.test(prevCh) && /[A-Za-z0-9]/.test(nextCh)) ||
+                    (/[A-Za-z0-9]/.test(prevCh) && /[\u0590-\u08FF]/.test(nextCh))) {
+                    skippedInvisibleAfterSpace = false;
+                    lastEmittedSpace = "";
+                    outChars.push("\u001F");
+                    sArr.push(i);
+                    eArr.push(i + step);
+                    i += step;
+                    continue;
+                }
+            }
             if (lastEmittedSpace)
                 skippedInvisibleAfterSpace = true;
             i += step;
@@ -642,8 +665,13 @@ function buildPatterns(p) {
         out.push({
             kind: "email",
             requiresChar: "@",
-            regex: /(?<![A-Za-z0-9_%+-])(?<![A-Za-z0-9_%+-]\.)(?<![A-Za-z0-9_%+-]\.\.)[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_.-])/g,
-            validator: (s) => {
+            regex: /(?<![\p{L}\p{M}0-9_%+-])(?<![\p{L}\p{M}0-9_%+-]\.)(?<![\p{L}\p{M}0-9_%+-]\.\.)[\p{L}\p{M}0-9_%+-]+(?:\.[\p{L}\p{M}0-9_%+-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_.-])/gu,
+            validator: (s, m, fullText) => {
+                if (m && typeof fullText === "string" && m.index > 0) {
+                    const before = fullText.slice(Math.max(0, m.index - 24), m.index);
+                    if (/\b[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/$/i.test(before))
+                        return false;
+                }
                 const at = s.indexOf("@");
                 if (at < 1)
                     return false;
@@ -739,7 +767,7 @@ function buildPatterns(p) {
         out.push({
             kind: "card",
             rewindOnReject: true,
-            regex: /(?<![A-Za-z0-9_.+\-\u2013])(?:\d{13,19}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|\d{4}([-\u2013])\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3}(?!\/\d))?(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|(?<!\d{4}[ \u00A0])\d{4}([ \u00A0])\d{4}\2\d{4}\2\d{4}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[ \u00A0]\d{4,}|[-\u2013][A-Za-z0-9_])|\d{4}([ \u00A0\-\u2013])\d{6}\3\d{4,5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{5,})|(?<!\d{4}[ \u00A0])4\d{3}([ \u00A0\-\u2013])\d{4}\4\d{5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{4,}))/g,
+            regex: /(?<![A-Za-z0-9_.+\-\u2013])(?:\d{13,19}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|\d{4}([-\u2013])\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3}(?!\/\d))?(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_])|(?<!\d{4}[ \u00A0])\d{4}([ \u00A0])\d{4}\2\d{4}\2\d{4}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[ \u00A0]\d{4,}|[-\u2013][A-Za-z0-9_])|\d{4}([ \u00A0\-\u2013])\d{6}\3\d{4,5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{5,})|(?<!\d{4}[ \u00A0])4\d{3}([ \u00A0\-\u2013])\d{4}\4\d{5}(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{4,})|(?<!\d{4}[ \u00A0])4\d{3}([ \u00A0\-\u2013])\d{4}\5\d{4}\5\d(?![A-Za-z0-9_]|\.[A-Za-z0-9_]|[-\u2013][A-Za-z0-9_]|[ \u00A0]\d{4,}|\/\d))/g,
             validator: cardGuard,
         });
         out.push({
@@ -905,28 +933,49 @@ function parentComposed(el) {
     return el.parentElement || (el.getRootNode?.()?.host ?? null);
 }
 // Extension-isolated registries & state (never trust page-writable DOM attributes)
-const originalMaskText = new WeakMap();
-const maskGroups = new WeakMap(); // span -> span[] for split-element matches
-const revealedMeta = new WeakMap(); // el -> { modeClass, fakeText, ... }
+let originalMaskText = new WeakMap();
+let maskGroups = new WeakMap(); // span -> span[] for split-element matches
+let revealedMeta = new WeakMap(); // el -> { modeClass, fakeText, ... }
 const ownedMaskSpans = new Set();
 const ownedSplitSpans = new Set();
 const collapsedMaskSpans = new WeakSet();
 const spanHitCountMap = new WeakMap();
 const ownedReadonlyInputs = new Set();
 const ownedAttrEls = new Set();
-const originalAttrValues = new WeakMap(); // el -> Map<attrName, originalValue>
-const expectedAttrValues = new WeakMap(); // el -> Map<attrName, redactedValue>
+let originalAttrValues = new WeakMap(); // el -> Map<attrName, originalValue>
+let expectedAttrValues = new WeakMap(); // el -> Map<attrName, redactedValue>
 const revealedAttrEls = new WeakSet();
 const ownedClickBlurEls = new Set();
 const ownedManualBlurEls = new Set();
 const revealedMaskEls = new WeakSet();
 const spanKindMap = new WeakMap();
 const spanModeMap = new WeakMap();
-const expectedMaskText = new WeakMap();
+let expectedMaskText = new WeakMap();
 const expectedMaskCanvas = new WeakMap();
 const activePixelateSpans = new Set();
-const savedInlineStyles = new WeakMap();
+let savedInlineStyles = new WeakMap();
 const inlineHardenedEls = new WeakSet();
+let savedAriaHidden = new WeakMap();
+const ownedOptionEls = new Set();
+let originalOptionText = new WeakMap();
+let expectedOptionText = new WeakMap();
+const addedOptionValueAttr = new WeakSet();
+const remaskAttempts = new WeakMap();
+const moGuardForNode = new WeakMap();
+const peekTimers = new Map();
+function clearPeekTimer(el) {
+    const tid = peekTimers.get(el);
+    if (tid !== undefined) {
+        clearTimeout(tid);
+        peekTimers.delete(el);
+    }
+}
+function clearAllPeekTimers() {
+    for (const tid of peekTimers.values()) {
+        clearTimeout(tid);
+    }
+    peekTimers.clear();
+}
 function isOwnedAutoMask(el) {
     return Boolean(el && (ownedMaskSpans.has(el) || ownedReadonlyInputs.has(el)));
 }
@@ -976,7 +1025,21 @@ function pruneDisconnectedOwned() {
             spanModeMap.delete(el);
             revealedMeta.delete(el);
             savedInlineStyles.delete(el);
+            savedAriaHidden.delete(el);
             pruned = true;
+        }
+    }
+    for (const el of Array.from(ownedOptionEls)) {
+        if (!el.isConnected) {
+            ownedOptionEls.delete(el);
+            originalOptionText.delete(el);
+            expectedOptionText.delete(el);
+            pruned = true;
+        }
+    }
+    for (const el of Array.from(peekTimers.keys())) {
+        if (!el.isConnected) {
+            clearPeekTimer(el);
         }
     }
     for (const el of Array.from(ownedAttrEls)) {
@@ -1657,35 +1720,38 @@ function scanElementAttributes(el) {
     if (!el.hasAttributes?.() || revealedAttrEls.has(el) || revealedMaskEls.has(el) || isSkippedForAttrs(el))
         return 0;
     let changed = 0;
+    const hadOwned = ownedAttrEls.has(el);
     for (const attr of SENSITIVE_TEXT_ATTRS) {
         const cur = el.getAttribute(attr);
         if (cur == null || !cur.trim()) {
-            deleteSavedAttr(el, attr);
+            if (hadOwned)
+                deleteSavedAttr(el, attr);
             continue;
         }
-        if (expectedAttrValues.get(el)?.get(attr) === cur)
+        if (hadOwned && expectedAttrValues.get(el)?.get(attr) === cur)
             continue;
         const redacted = redactAttrText(cur);
         if (redacted !== null && redacted !== cur) {
             setSavedAttr(el, attr, cur, redacted);
             changed++;
         }
-        else {
+        else if (hadOwned) {
             deleteSavedAttr(el, attr);
         }
     }
     if (upperTag(el) === "A" && patterns.some((p) => p.kind === "email")) {
         const curHref = el.getAttribute("href");
         if (curHref == null || !curHref.trim()) {
-            deleteSavedAttr(el, "href");
+            if (hadOwned)
+                deleteSavedAttr(el, "href");
         }
-        else if (expectedAttrValues.get(el)?.get("href") !== curHref) {
+        else if (!hadOwned || expectedAttrValues.get(el)?.get("href") !== curHref) {
             const addr = extractMailtoTarget(curHref);
             if (addr && findHits(addr).some((h) => h.kind === "email")) {
                 setSavedAttr(el, "href", curHref, "mailto:redacted@invalid");
                 changed++;
             }
-            else {
+            else if (hadOwned) {
                 deleteSavedAttr(el, "href");
             }
         }
@@ -2045,6 +2111,21 @@ function collectInlineRuns(container) {
         (container.childNodes.length === 1 && container.firstChild.nodeType === Node.TEXT_NODE)) {
         return [];
     }
+    let hasInlineCandidate = false;
+    for (let c = container.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === Node.TEXT_NODE) {
+            if (c.nodeValue && c.nodeValue.trim()) {
+                hasInlineCandidate = true;
+                break;
+            }
+        }
+        else if (c.nodeType === Node.ELEMENT_NODE && INLINE_PASSTHROUGH_TAGS.has(upperTag(c))) {
+            hasInlineCandidate = true;
+            break;
+        }
+    }
+    if (!hasInlineCandidate)
+        return [];
     const runs = [];
     let cur = [];
     const flush = () => {
@@ -2361,11 +2442,45 @@ function isEligibleReadonlyInput(el) {
     }
     return tag === "TEXTAREA" && (el.readOnly || el.disabled);
 }
+function applyInputA11yHide(inp) {
+    if (!inp || inp.nodeType !== 1)
+        return;
+    if (!savedAriaHidden.has(inp)) {
+        savedAriaHidden.set(inp, inp.hasAttribute("aria-hidden") ? inp.getAttribute("aria-hidden") : null);
+    }
+    if (inp.getAttribute("aria-hidden") !== "true") {
+        withInternalMutation(() => {
+            inp.setAttribute("aria-hidden", "true");
+        });
+    }
+    try {
+        const rootNode = inp.getRootNode?.();
+        const active = rootNode && "activeElement" in rootNode ? rootNode.activeElement : document.activeElement;
+        if (active === inp && typeof inp.blur === "function")
+            inp.blur();
+    }
+    catch {
+        /* ignore */
+    }
+}
+function restoreInputA11yHide(inp) {
+    if (!inp || !savedAriaHidden.has(inp))
+        return;
+    const prev = savedAriaHidden.get(inp);
+    savedAriaHidden.delete(inp);
+    withInternalMutation(() => {
+        if (prev === null)
+            inp.removeAttribute("aria-hidden");
+        else
+            inp.setAttribute("aria-hidden", prev);
+    });
+}
 function unmaskReadonlyInput(inp) {
     ownedReadonlyInputs.delete(inp);
     spanKindMap.delete(inp);
     spanModeMap.delete(inp);
     clearProtectedStyleProps(inp, true);
+    restoreInputA11yHide(inp);
     withInternalMutation(() => {
         inp.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES);
     });
@@ -2414,12 +2529,14 @@ function scanSingleProtectedInput(inp) {
                         ownedClickBlurEls.add(inp);
                     }
                 });
+                applyInputA11yHide(inp);
                 spanKindMap.set(inp, hits[0].kind);
                 spanModeMap.set(inp, targetMode);
                 return 1;
             }
             return 0;
         }
+        applyInputA11yHide(inp);
         spanKindMap.set(inp, hits[0].kind);
         spanModeMap.set(inp, targetMode);
         if (!inp.classList.contains(CLS_MASK) || !inp.classList.contains(modeCls)) {
@@ -2441,6 +2558,7 @@ function scanSingleProtectedInput(inp) {
     withInternalMutation(() => {
         inp.classList.add(CLS_MASK, modeCls);
     });
+    applyInputA11yHide(inp);
     ownedReadonlyInputs.add(inp);
     spanKindMap.set(inp, hits[0].kind);
     spanModeMap.set(inp, targetMode);
@@ -2465,22 +2583,148 @@ function scanReadonlyInputs(root) {
         count += scanSingleProtectedInput(inp);
     return count;
 }
-const SYNC_SCAN_BUDGET_MS = 12;
-const OVERFLOW_SCAN_DELAY_MS = 16;
-const activeScanJobs = [];
-let workFrameId = null;
-let workFrameIsRaf = false;
-function cancelWorkFrame() {
-    if (workFrameId !== null) {
-        if (workFrameIsRaf && typeof cancelAnimationFrame === "function")
-            cancelAnimationFrame(workFrameId);
+function hasSkippedOptionAncestor(opt) {
+    let cur = parentComposed(opt);
+    while (cur && cur.nodeType === 1) {
+        const tag = upperTag(cur);
+        if (tag !== "SELECT" && tag !== "OPTGROUP" &&
+            (SKIP_TAGS.has(tag) || cur.isContentEditable || isOwnedProtected(cur))) {
+            return true;
+        }
+        cur = parentComposed(cur);
+    }
+    return false;
+}
+function redactOptionText(rawVal, clean) {
+    const parts = [];
+    let cursor = 0;
+    for (const h of clean) {
+        if (h.s > cursor)
+            parts.push(rawVal.slice(cursor, h.s));
+        const matched = rawVal.slice(h.s, h.e);
+        if (currentMode === "fake")
+            parts.push(fakeValue(h.kind, matched));
+        else if (currentMode === "blur")
+            parts.push(blurMaskText(matched));
         else
-            clearTimeout(workFrameId);
-        workFrameId = null;
-        workFrameIsRaf = false;
+            parts.push(solidMaskText(matched));
+        cursor = h.e;
+    }
+    if (cursor < rawVal.length)
+        parts.push(rawVal.slice(cursor));
+    return parts.join("");
+}
+function unmaskOption(opt) {
+    const orig = originalOptionText.get(opt);
+    const exp = expectedOptionText.get(opt);
+    ownedOptionEls.delete(opt);
+    originalOptionText.delete(opt);
+    expectedOptionText.delete(opt);
+    const addedVal = addedOptionValueAttr.has(opt);
+    addedOptionValueAttr.delete(opt);
+    withInternalMutation(() => {
+        if (orig !== undefined && (exp === undefined || opt.textContent === exp)) {
+            opt.textContent = orig;
+        }
+        if (addedVal && orig !== undefined && opt.getAttribute("value") === orig) {
+            opt.removeAttribute("value");
+        }
+    });
+}
+function restoreOptionsIn(root) {
+    for (const opt of Array.from(ownedOptionEls)) {
+        if (!isElementInRoot(opt, root))
+            continue;
+        unmaskOption(opt);
     }
 }
-function createScanJob(root) {
+function scanSingleOption(opt) {
+    if (!opt || !opt.isConnected) {
+        if (opt && ownedOptionEls.has(opt))
+            unmaskOption(opt);
+        return 0;
+    }
+    if (hasSkippedOptionAncestor(opt)) {
+        if (ownedOptionEls.has(opt)) {
+            unmaskOption(opt);
+            return 1;
+        }
+        return 0;
+    }
+    const cur = opt.textContent || "";
+    if (ownedOptionEls.has(opt)) {
+        if (expectedOptionText.get(opt) === cur)
+            return 0;
+        const oldOrig = originalOptionText.get(opt);
+        const hadAddedVal = addedOptionValueAttr.has(opt);
+        ownedOptionEls.delete(opt);
+        originalOptionText.delete(opt);
+        expectedOptionText.delete(opt);
+        addedOptionValueAttr.delete(opt);
+        if (hadAddedVal && oldOrig !== undefined && opt.getAttribute("value") === oldOrig) {
+            withInternalMutation(() => {
+                opt.removeAttribute("value");
+            });
+        }
+    }
+    const clean = cur.trim() ? findHits(cur) : [];
+    if (!clean.length)
+        return 0;
+    const redacted = redactOptionText(cur, clean);
+    if (redacted === cur)
+        return 0;
+    if (!opt.hasAttribute("value")) {
+        addedOptionValueAttr.add(opt);
+        withInternalMutation(() => {
+            opt.setAttribute("value", cur);
+        });
+    }
+    originalOptionText.set(opt, cur);
+    expectedOptionText.set(opt, redacted);
+    ownedOptionEls.add(opt);
+    withInternalMutation(() => {
+        opt.textContent = redacted;
+    });
+    return 1;
+}
+const SYNC_SCAN_BUDGET_MS = 12;
+const INITIAL_VEIL_SCAN_BUDGET_MS = 120;
+const WORK_CHUNK_BUDGET_MS = 18;
+const OVERFLOW_SCAN_DELAY_MS = 16;
+const SHADOW_SWEEP_INTERVAL_MS = 1500;
+const SHADOW_SWEEP_BUDGET_MS = 10;
+const PEEK_TIMEOUT_MS = 10000;
+const REMASK_WINDOW_MS = 1000;
+const REMASK_MAX_PER_WINDOW = 5;
+const REMASK_COOLDOWN_MS = 5000;
+const activeScanJobs = [];
+let workFrameScheduled = false;
+let workFrameTimer = null;
+let workFrameGen = 0;
+let workChannel = null;
+function closeWorkChannel() {
+    if (workChannel) {
+        try {
+            workChannel.port1.onmessage = null;
+            workChannel.port1.close();
+            workChannel.port2.close();
+        }
+        catch {
+            /* ignore */
+        }
+        workChannel = null;
+    }
+}
+function cancelWorkFrame() {
+    workFrameGen++;
+    workFrameScheduled = false;
+    if (workFrameTimer !== null) {
+        clearTimeout(workFrameTimer);
+        workFrameTimer = null;
+    }
+    closeWorkChannel();
+}
+function createScanJob(root, guardEl = null) {
     const doc = root instanceof Document ? root : root.ownerDocument;
     if (!doc)
         return null;
@@ -2492,8 +2736,10 @@ function createScanJob(root) {
                     return NodeFilter.FILTER_REJECT;
                 }
                 const tag = upperTag(n);
-                if (SKIP_TAGS.has(tag) && tag !== "INPUT" && tag !== "TEXTAREA")
+                if (SKIP_TAGS.has(tag) && tag !== "INPUT" && tag !== "TEXTAREA" &&
+                    tag !== "SELECT" && tag !== "OPTION" && tag !== "OPTGROUP") {
                     return NodeFilter.FILTER_REJECT;
+                }
                 return NodeFilter.FILTER_ACCEPT;
             }
             if (n.nodeType === Node.TEXT_NODE) {
@@ -2510,6 +2756,7 @@ function createScanJob(root) {
     return {
         root,
         walker,
+        guardEl,
         started: false,
         nextNode: null,
     };
@@ -2530,6 +2777,9 @@ function visitScanElement(el) {
     if ((tag === "INPUT" || tag === "TEXTAREA") &&
         (isEligibleReadonlyInput(el) || ownedReadonlyInputs.has(el))) {
         count += scanSingleProtectedInput(el);
+    }
+    else if (tag === "OPTION") {
+        count += scanSingleOption(el);
     }
     if (el.hasAttributes?.()) {
         count += scanElementAttributes(el);
@@ -2570,10 +2820,19 @@ function processScanWork(deadline, { deferPixelate = true } = {}) {
             }
             if (!job.started) {
                 job.started = true;
-                const rootAnc = root.nodeType === 11 ? root.host : parentComposed(root);
-                if (rootAnc && (isSkippedAncestor(rootAnc) || closestOwnedComposed(rootAnc, isOwnedProtected))) {
-                    activeScanJobs.shift();
-                    continue;
+                const rootTag = root.nodeType === Node.ELEMENT_NODE ? upperTag(root) : "";
+                if (rootTag === "OPTION" || rootTag === "OPTGROUP") {
+                    if (hasSkippedOptionAncestor(root)) {
+                        activeScanJobs.shift();
+                        continue;
+                    }
+                }
+                else {
+                    const rootAnc = root.nodeType === 11 ? root.host : parentComposed(root);
+                    if (rootAnc && (isSkippedAncestor(rootAnc) || closestOwnedComposed(rootAnc, isOwnedProtected))) {
+                        activeScanJobs.shift();
+                        continue;
+                    }
                 }
                 if (root.nodeType === 11) {
                     count += scanInlineContainer(root);
@@ -2583,34 +2842,49 @@ function processScanWork(deadline, { deferPixelate = true } = {}) {
                         activeScanJobs.shift();
                         continue;
                     }
-                    const rootTag = upperTag(root);
-                    if (SKIP_TAGS.has(rootTag) && rootTag !== "INPUT" && rootTag !== "TEXTAREA") {
+                    if (SKIP_TAGS.has(rootTag) && rootTag !== "INPUT" && rootTag !== "TEXTAREA" &&
+                        rootTag !== "SELECT" && rootTag !== "OPTION" && rootTag !== "OPTGROUP") {
                         activeScanJobs.shift();
                         continue;
                     }
-                    if (!INLINE_GROUP_TAGS.has(rootTag)) {
+                    if (!INLINE_GROUP_TAGS.has(rootTag) && rootTag !== "OPTION" && rootTag !== "SELECT" && rootTag !== "OPTGROUP") {
                         const anc = root.closest?.(INLINE_GROUP_SELECTOR);
                         if (anc)
                             count += scanInlineContainer(anc);
                         else if (root.parentNode?.nodeType === 11)
                             count += scanInlineContainer(root.parentNode);
                     }
-                    count += visitScanElement(root);
+                    const elMasked = visitScanElement(root);
+                    count += elMasked;
+                    if (elMasked > 0 && job.guardEl) {
+                        recordRemaskAttempt(job.guardEl);
+                        job.guardEl = null;
+                    }
                     steps++;
                 }
                 job.nextNode = job.walker.nextNode();
             }
             while (job.nextNode) {
-                if (steps > 0 && (steps & 31) === 0 && nowMs() >= deadline) {
+                if (steps > 0 && (steps & 63) === 0 && nowMs() >= deadline) {
                     return count;
                 }
                 const cur = job.nextNode;
                 if (cur.nodeType === Node.TEXT_NODE) {
                     job.nextNode = job.walker.nextNode();
-                    count += visitScanTextNode(cur);
+                    const tnMasked = visitScanTextNode(cur);
+                    count += tnMasked;
+                    if (tnMasked > 0 && job.guardEl) {
+                        recordRemaskAttempt(job.guardEl);
+                        job.guardEl = null;
+                    }
                 }
                 else if (cur.nodeType === Node.ELEMENT_NODE) {
-                    count += visitScanElement(cur);
+                    const elMasked = visitScanElement(cur);
+                    count += elMasked;
+                    if (elMasked > 0 && job.guardEl) {
+                        recordRemaskAttempt(job.guardEl);
+                        job.guardEl = null;
+                    }
                     job.nextNode = job.walker.nextNode();
                 }
                 else {
@@ -2633,46 +2907,62 @@ function processScanWork(deadline, { deferPixelate = true } = {}) {
     return count;
 }
 function scheduleWorkFrame() {
-    if (!isExtensionContextValid() || workFrameId !== null || activeScanJobs.length === 0)
+    if (!isExtensionContextValid() || workFrameScheduled || activeScanJobs.length === 0)
         return;
+    workFrameScheduled = true;
+    const gen = workFrameGen;
     const run = () => {
-        workFrameId = null;
-        workFrameIsRaf = false;
+        if (gen !== workFrameGen)
+            return;
+        workFrameScheduled = false;
+        workFrameTimer = null;
         if (!isExtensionContextValid()) {
             teardownInvalidatedContext();
             return;
         }
         if (!autoEnabled || patterns.length === 0 || activeScanJobs.length === 0) {
             activeScanJobs.length = 0;
+            if (!bootVeilLifted)
+                liftBootVeil();
+            closeWorkChannel();
             return;
         }
-        processScanWork(nowMs() + SYNC_SCAN_BUDGET_MS, { deferPixelate: true });
+        processScanWork(nowMs() + WORK_CHUNK_BUDGET_MS, { deferPixelate: true });
         takeObserverRecords();
-        reportBadge();
-        if (activeScanJobs.length > 0)
+        if (activeScanJobs.length > 0) {
             scheduleWorkFrame();
+        }
+        else {
+            if (!bootVeilLifted)
+                liftBootVeil();
+            reportBadge();
+            closeWorkChannel();
+        }
     };
-    if (typeof requestAnimationFrame === "function") {
-        workFrameIsRaf = true;
-        workFrameId = requestAnimationFrame(run);
+    if (typeof MessageChannel === "function") {
+        if (!workChannel) {
+            workChannel = new MessageChannel();
+        }
+        workChannel.port1.onmessage = run;
+        workChannel.port2.postMessage(null);
     }
     else {
-        workFrameIsRaf = false;
-        workFrameId = setTimeout(run, 0);
+        workFrameTimer = setTimeout(run, 0);
     }
 }
-function enqueueScanRoot(root) {
+function enqueueScanRoot(root, guardEl = null) {
     if (!root)
-        return;
+        return 0;
     if (root.nodeType === Node.TEXT_NODE) {
         if (!root.isConnected)
-            return;
+            return 0;
         const p = root.parentNode;
         const el = root.parentElement || (p && p.nodeType === 11 ? p.host : null);
         if (!el || isSkippedAncestor(el) || closestOwnedComposed(el, isOwnedProtected))
-            return;
+            return 0;
+        let masked = 0;
         if (p && p.nodeType === 11) {
-            scanInlineContainer(p);
+            masked += scanInlineContainer(p);
         }
         else if (root.parentElement &&
             (root.parentElement.childNodes.length > 1 || INLINE_PASSTHROUGH_TAGS.has(upperTag(root.parentElement)))) {
@@ -2680,27 +2970,34 @@ function enqueueScanRoot(root) {
                 ? root.parentElement
                 : root.parentElement.closest?.(INLINE_GROUP_SELECTOR);
             if (grp)
-                scanInlineContainer(grp);
+                masked += scanInlineContainer(grp);
         }
         if (root.isConnected)
-            maskTextNodeMatches(root);
-        return;
+            masked += maskTextNodeMatches(root);
+        return masked;
     }
-    if (root.nodeType === Node.ELEMENT_NODE &&
-        (upperTag(root) === "INPUT" || upperTag(root) === "TEXTAREA")) {
-        if (isEligibleReadonlyInput(root) || ownedReadonlyInputs.has(root))
-            scanSingleProtectedInput(root);
-        if (root.hasAttributes?.())
-            scanElementAttributes(root);
-        return;
+    if (root.nodeType === Node.ELEMENT_NODE) {
+        const rootTag = upperTag(root);
+        if (rootTag === "INPUT" || rootTag === "TEXTAREA") {
+            let masked = 0;
+            if (isEligibleReadonlyInput(root) || ownedReadonlyInputs.has(root))
+                masked += scanSingleProtectedInput(root);
+            if (root.hasAttributes?.())
+                masked += scanElementAttributes(root);
+            return masked;
+        }
+        if (rootTag === "OPTION") {
+            return scanSingleOption(root);
+        }
     }
     if (activeScanJobs.some((j) => j.root === root))
-        return;
-    const job = createScanJob(root);
+        return 0;
+    const job = createScanJob(root, guardEl);
     if (job)
         activeScanJobs.push(job);
+    return 0;
 }
-function scanRoot(root, { deferPixelate = false } = {}) {
+function scanRoot(root, { deferPixelate = false, budgetMs = SYNC_SCAN_BUDGET_MS } = {}) {
     if (!root || !autoEnabled || patterns.length === 0)
         return 0;
     const prevQueue = deferredPixelateQueue;
@@ -2709,11 +3006,10 @@ function scanRoot(root, { deferPixelate = false } = {}) {
     let count = 0;
     try {
         if (root.nodeType === Node.TEXT_NODE) {
-            enqueueScanRoot(root);
-            return 0;
+            return enqueueScanRoot(root);
         }
-        enqueueScanRoot(root);
-        count += processScanWork(nowMs() + SYNC_SCAN_BUDGET_MS, { deferPixelate });
+        count += enqueueScanRoot(root);
+        count += processScanWork(nowMs() + budgetMs, { deferPixelate });
     }
     finally {
         deferredPixelateQueue = prevQueue;
@@ -2822,6 +3118,43 @@ function isMaskContentIntact(maskEl) {
     const exp = expectedMaskText.get(maskEl);
     return exp !== undefined && maskEl.childElementCount === 0 && maskEl.textContent === exp;
 }
+function isRemaskCoolingDown(el, now = nowMs()) {
+    if (!el || el.nodeType !== 1)
+        return false;
+    const st = remaskAttempts.get(el);
+    if (!st)
+        return false;
+    if (st.cooldownUntil > now)
+        return true;
+    if (st.cooldownUntil > 0 && st.cooldownUntil <= now) {
+        remaskAttempts.delete(el);
+    }
+    return false;
+}
+function recordRemaskAttempt(el, now = nowMs()) {
+    if (!el || el.nodeType !== 1)
+        return false;
+    let st = remaskAttempts.get(el);
+    if (!st || now - st.windowStart > REMASK_WINDOW_MS) {
+        st = { count: 1, windowStart: now, cooldownUntil: 0 };
+        remaskAttempts.set(el, st);
+        return false;
+    }
+    st.count++;
+    if (st.count > REMASK_MAX_PER_WINDOW) {
+        st.cooldownUntil = now + REMASK_COOLDOWN_MS;
+        return true;
+    }
+    return false;
+}
+function queueFromMO(node, guardEl) {
+    if (guardEl && isRemaskCoolingDown(guardEl))
+        return false;
+    if (guardEl && guardEl.nodeType === 1)
+        moGuardForNode.set(node, guardEl);
+    pending.add(node);
+    return true;
+}
 function handleExternalMaskMutation(maskEl) {
     if (internalMutationDepth > 0 || !maskEl || !maskEl.isConnected)
         return;
@@ -2832,7 +3165,7 @@ function handleExternalMaskMutation(maskEl) {
     const rescanTarget = maskEl.parentElement || (maskEl.getRootNode?.()?.nodeType === 11 ? maskEl.getRootNode() : null);
     invalidateMutatedMask(maskEl);
     if (rescanTarget)
-        pending.add(rescanTarget);
+        queueFromMO(rescanTarget, rescanTarget.nodeType === 1 ? rescanTarget : null);
 }
 function reassertOwnedElement(el, attrName) {
     if (!el || !el.isConnected || revealedMaskEls.has(el))
@@ -2882,6 +3215,10 @@ function reassertOwnedElement(el, attrName) {
                 el.classList.remove(...ALL_MODE_CLASSES);
                 el.classList.add(CLS_MASK, modeCls);
             });
+            mutated = true;
+        }
+        if (attrName === "aria-hidden" && el.getAttribute("aria-hidden") !== "true") {
+            applyInputA11yHide(el);
             mutated = true;
         }
         if (attrName === "style" && el.style) {
@@ -2986,12 +3323,17 @@ function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = tru
             processed++;
         }
         if (!exhausted) {
+            const recordedGuards = new Set();
             for (const n of pending) {
                 if (processed > 0 && nowMs() >= deadline) {
                     exhausted = true;
                     break;
                 }
                 pending.delete(n);
+                const guardEl = moGuardForNode.get(n);
+                moGuardForNode.delete(n);
+                if (guardEl && isRemaskCoolingDown(guardEl))
+                    continue;
                 const connected = n.nodeType === 11 ? Boolean(n.host?.isConnected) : n.isConnected !== false;
                 if (!connected)
                     continue;
@@ -3010,7 +3352,11 @@ function drainPendingQueue(budgetMs = SYNC_SCAN_BUDGET_MS, { deferPixelate = tru
                 }
                 if (autoEnabled && patterns.length > 0) {
                     try {
-                        enqueueScanRoot(n);
+                        const masked = enqueueScanRoot(n, guardEl);
+                        if (masked > 0 && guardEl && !recordedGuards.has(guardEl)) {
+                            recordedGuards.add(guardEl);
+                            recordRemaskAttempt(guardEl);
+                        }
                         if (n.nodeType !== Node.TEXT_NODE)
                             scannedRoots.add(n);
                     }
@@ -3163,10 +3509,14 @@ function attachObserver(root) {
                                     }
                                     else if (!maskEl && upperTag(p) === "TEXTAREA") {
                                         if (isEligibleReadonlyInput(p) || ownedReadonlyInputs.has(p))
-                                            pending.add(p);
+                                            queueFromMO(p, p);
+                                    }
+                                    else if (!maskEl && upperTag(p) === "OPTION") {
+                                        if (!ownedOptionEls.has(p) || expectedOptionText.get(p) !== (p.textContent || ""))
+                                            queueFromMO(p, p);
                                     }
                                     else if (!maskEl) {
-                                        pending.add(n);
+                                        queueFromMO(n, p);
                                     }
                                 }
                                 return;
@@ -3182,14 +3532,19 @@ function attachObserver(root) {
                                         return;
                                     }
                                 }
-                                pending.add(n);
+                                const guardEl = (m.target && m.target.nodeType === 1 && m.removedNodes.length > 0) ? m.target : null;
+                                queueFromMO(n, guardEl);
                             }
                         });
                         if (autoEnabled && m.target && m.target.nodeType === Node.ELEMENT_NODE) {
                             const mt = m.target;
                             if (upperTag(mt) === "TEXTAREA" &&
                                 (isEligibleReadonlyInput(mt) || ownedReadonlyInputs.has(mt))) {
-                                pending.add(mt);
+                                queueFromMO(mt, mt);
+                            }
+                            else if (upperTag(mt) === "OPTION" &&
+                                (!ownedOptionEls.has(mt) || expectedOptionText.get(mt) !== (mt.textContent || ""))) {
+                                queueFromMO(mt, mt);
                             }
                             const maskEl = closestOwnedComposed(mt, isOwnedAutoMask);
                             if (maskEl && ownedMaskSpans.has(maskEl))
@@ -3211,10 +3566,14 @@ function attachObserver(root) {
                             }
                             else if (!maskEl && upperTag(p) === "TEXTAREA") {
                                 if (isEligibleReadonlyInput(p) || ownedReadonlyInputs.has(p))
-                                    pending.add(p);
+                                    queueFromMO(p, p);
+                            }
+                            else if (!maskEl && upperTag(p) === "OPTION") {
+                                if (!ownedOptionEls.has(p) || expectedOptionText.get(p) !== (p.textContent || ""))
+                                    queueFromMO(p, p);
                             }
                             else if (!maskEl) {
-                                pending.add(t);
+                                queueFromMO(t, p);
                             }
                         }
                     }
@@ -3224,10 +3583,10 @@ function attachObserver(root) {
                         if (attrName === "open") {
                             sawModalChange = true;
                         }
-                        else if (attrName === "class" || attrName === "style") {
+                        else if (attrName === "class" || attrName === "style" || attrName === "aria-hidden") {
                             if (el && el.nodeType === 1) {
                                 if (el === panicOverlayEl) {
-                                    if (panicOn)
+                                    if (attrName !== "aria-hidden" && panicOn)
                                         sawPanicTamper = true;
                                 }
                                 else if (isOwnedProtected(el)) {
@@ -3305,7 +3664,7 @@ function attachObserver(root) {
         attributes: true,
         attributeFilter: [
             "open", "readonly", "value", "type", "disabled", "contenteditable",
-            "class", "style", "title", "alt", "placeholder", "aria-label", "href",
+            "class", "style", "aria-hidden", "title", "alt", "placeholder", "aria-label", "href",
         ],
     };
     mo.observe(root, obsOpts);
@@ -3722,6 +4081,7 @@ function setAutoElementRevealed(el, reveal) {
                 revealedMeta.set(m, { modeClass: modeCls, hadManual, hadClick, revealedValue: m.value || "" });
                 revealedMaskEls.add(m);
                 clearProtectedStyleProps(m, true);
+                restoreInputA11yHide(m);
                 withInternalMutation(() => {
                     m.classList.remove(CLS_MASK, ...ALL_MODE_CLASSES, CLS_MANUALBLUR, CLS_CLICKBLUR);
                 });
@@ -3729,6 +4089,7 @@ function setAutoElementRevealed(el, reveal) {
                     temporarilyRestoreAttrs(m);
             }
             else {
+                clearPeekTimer(m);
                 const meta = revealedMeta.get(m);
                 const inputMode = activeMode === "solid" ? "solid" : "blur";
                 const inputModeCls = modeClasses[inputMode];
@@ -3746,10 +4107,14 @@ function setAutoElementRevealed(el, reveal) {
                         ownedClickBlurEls.add(m);
                     }
                 });
+                applyInputA11yHide(m);
                 if (ownedAttrEls.has(m))
                     reapplyRedactedAttrs(m);
             }
             continue;
+        }
+        if (!reveal) {
+            clearPeekTimer(m);
         }
         const orig = originalMaskText.get(m);
         const parentAnchor = m.closest?.("a");
@@ -3865,20 +4230,48 @@ function setAutoElementRevealed(el, reveal) {
     }
     takeObserverRecords();
 }
+function schedulePeekTimeout(target) {
+    if (!target)
+        return;
+    const keyEl = (maskGroups.get(target) || [target])[0];
+    clearPeekTimer(keyEl);
+    const tid = setTimeout(() => {
+        peekTimers.delete(keyEl);
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
+        if (keyEl.isConnected && (revealedMaskEls.has(keyEl) || revealedAttrEls.has(keyEl))) {
+            toggleElementReveal(keyEl, false);
+            if (isExtensionContextValid())
+                reportBadge(true);
+        }
+    }, PEEK_TIMEOUT_MS);
+    peekTimers.set(keyEl, tid);
+}
 function toggleElementReveal(target, forceReveal) {
     if (!target || target.nodeType !== 1)
         return false;
+    const keyEl = (maskGroups.get(target) || [target])[0];
     if (isOwnedAutoMask(target)) {
         const isRev = revealedMaskEls.has(target);
         const next = forceReveal !== undefined ? forceReveal : !isRev;
         if (next !== isRev) {
             setAutoElementRevealed(target, next);
+            if (next)
+                schedulePeekTimeout(keyEl);
+            else
+                clearPeekTimer(keyEl);
         }
         else if (next && (ownedManualBlurEls.has(target) || ownedClickBlurEls.has(target))) {
             withInternalMutation(() => {
                 target.classList.remove(CLS_MANUALBLUR, CLS_CLICKBLUR);
             });
             takeObserverRecords();
+            schedulePeekTimeout(keyEl);
+        }
+        else if (!next) {
+            clearPeekTimer(keyEl);
         }
         return true;
     }
@@ -3897,8 +4290,10 @@ function toggleElementReveal(target, forceReveal) {
             if (ownedAttrEls.has(target))
                 temporarilyRestoreAttrs(target);
             takeObserverRecords();
+            schedulePeekTimeout(keyEl);
         }
         else if (!next && isRev) {
+            clearPeekTimer(keyEl);
             const meta = revealedMeta.get(target);
             revealedMaskEls.delete(target);
             withInternalMutation(() => {
@@ -3920,10 +4315,14 @@ function toggleElementReveal(target, forceReveal) {
     if (ownedAttrEls.has(target)) {
         const isRev = revealedAttrEls.has(target);
         const next = forceReveal !== undefined ? forceReveal : !isRev;
-        if (next && !isRev)
+        if (next && !isRev) {
             temporarilyRestoreAttrs(target);
-        else if (!next && isRev)
+            schedulePeekTimeout(keyEl);
+        }
+        else if (!next && isRev) {
+            clearPeekTimer(keyEl);
             reapplyRedactedAttrs(target);
+        }
         takeObserverRecords();
         return true;
     }
@@ -3948,6 +4347,7 @@ function findInteractiveTargetFromEvent(e) {
     return null;
 }
 function rehideAllRevealed() {
+    clearAllPeekTimers();
     let changed = false;
     const seenGroups = new Set();
     for (const el of Array.from(ownedMaskSpans)) {
@@ -3988,7 +4388,8 @@ function rehideAllRevealed() {
     }
     if (changed) {
         takeObserverRecords();
-        reportBadge(true);
+        if (isExtensionContextValid())
+            reportBadge(true);
     }
     return changed;
 }
@@ -4023,8 +4424,17 @@ function onDocumentClick(e) {
         teardownInvalidatedContext();
         return;
     }
-    if (!e.isTrusted || pickMode || !e.altKey)
+    if (!e.isTrusted || pickMode)
         return;
+    if (!e.altKey) {
+        if (!panicOn && peekTimers.size > 0) {
+            const target = findInteractiveTargetFromEvent(e);
+            const insideRevealed = Boolean(target && (revealedMaskEls.has(target) || revealedAttrEls.has(target)));
+            if (!insideRevealed)
+                rehideAllRevealed();
+        }
+        return;
+    }
     const target = findInteractiveTargetFromEvent(e);
     if (!target)
         return;
@@ -4067,6 +4477,16 @@ function onReadonlyInputEvent(e) {
         return;
     const t = e.target;
     if (t && t.nodeType === 1) {
+        if (e.type === "focus" && ownedReadonlyInputs.has(t) && !revealedMaskEls.has(t)) {
+            try {
+                if (typeof t.blur === "function")
+                    t.blur();
+            }
+            catch {
+                /* ignore */
+            }
+            return;
+        }
         if (isEligibleReadonlyInput(t) || ownedReadonlyInputs.has(t)) {
             pending.add(t);
             scheduleScan();
@@ -4506,6 +4926,16 @@ function countLiveMasks() {
         if (!el.isConnected || revealedMaskEls.has(el))
             continue;
         countedEls.add(el);
+        if (ownedAttrEls.size > 0) {
+            let anc = el.parentElement;
+            while (anc && anc !== document.body && anc !== document.documentElement) {
+                if (ownedAttrEls.has(anc)) {
+                    countedEls.add(anc);
+                    break;
+                }
+                anc = anc.parentElement;
+            }
+        }
         const grp = maskGroups.get(el);
         if (grp) {
             if (seenGroups.has(grp))
@@ -4516,6 +4946,12 @@ function countLiveMasks() {
     }
     for (const el of ownedReadonlyInputs) {
         if (!el.isConnected || revealedMaskEls.has(el) || countedEls.has(el))
+            continue;
+        countedEls.add(el);
+        count++;
+    }
+    for (const el of ownedOptionEls) {
+        if (!el.isConnected || countedEls.has(el))
             continue;
         countedEls.add(el);
         count++;
@@ -4802,6 +5238,7 @@ function restoreMasksIn(root, { keepRevealed = false } = {}) {
         revealedMaskEls.delete(el);
         revealedMeta.delete(el);
     }
+    restoreOptionsIn(root);
     restoreAttributesIn(root, { keepRevealed });
 }
 function getEffectiveHostname() {
@@ -4838,6 +5275,68 @@ let domContentLoadedBound = false;
 let windowLoadBound = false;
 let shadowCatchupScheduled = false;
 const shadowCatchupTimers = [];
+let shadowSweepInterval = null;
+let shadowSweepWalker = null;
+function discoverShadowRootsBudgeted(root, budgetMs) {
+    if (!root || !isExtensionContextValid())
+        return [];
+    const doc = root instanceof Document ? root : root.ownerDocument;
+    if (!doc)
+        return [];
+    if (!shadowSweepWalker) {
+        shadowSweepWalker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    }
+    const deadline = nowMs() + budgetMs;
+    const newlyFound = [];
+    let steps = 0;
+    let el;
+    while ((el = shadowSweepWalker.nextNode())) {
+        if (el.shadowRoot) {
+            const sr = el.shadowRoot;
+            const isNew = !observedRoots.has(sr);
+            injectStyles(sr);
+            attachObserver(sr);
+            if (isNew)
+                newlyFound.push(sr);
+            const nested = discoverShadowRootsIn(sr, { deadline });
+            for (const nsr of nested)
+                newlyFound.push(nsr);
+        }
+        if ((++steps & 31) === 0 && nowMs() >= deadline)
+            return newlyFound;
+    }
+    shadowSweepWalker = null;
+    return newlyFound;
+}
+function stopShadowSweep() {
+    shadowSweepWalker = null;
+    if (shadowSweepInterval !== null) {
+        clearInterval(shadowSweepInterval);
+        shadowSweepInterval = null;
+    }
+}
+function startShadowSweep() {
+    if (shadowSweepInterval !== null || !isExtensionContextValid())
+        return;
+    shadowSweepInterval = setInterval(() => {
+        if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+        }
+        if (!autoEnabled || sitePaused || patterns.length === 0 || document.hidden || !document.documentElement)
+            return;
+        const newlyFound = discoverShadowRootsBudgeted(document.documentElement, SHADOW_SWEEP_BUDGET_MS);
+        if (!newlyFound.length)
+            return;
+        let changed = 0;
+        for (const sr of newlyFound)
+            changed += scanRoot(sr, { deferPixelate: true });
+        if (changed > 0 || activeScanJobs.length > 0) {
+            takeObserverRecords();
+            reportBadge();
+        }
+    }, SHADOW_SWEEP_INTERVAL_MS);
+}
 function runShadowCatchup() {
     if (!isExtensionContextValid()) {
         teardownInvalidatedContext();
@@ -4875,18 +5374,23 @@ function onDomContentLoaded() {
     }
     injectStyles();
     if (autoEnabled && document.documentElement) {
-        discoverShadowRootsIn(document.documentElement, { deadline: nowMs() + SYNC_SCAN_BUDGET_MS });
-        scanRoot(document.documentElement, { deferPixelate: true });
+        const veilBudget = !bootVeilLifted
+            ? Math.min(INITIAL_VEIL_SCAN_BUDGET_MS, Math.max(SYNC_SCAN_BUDGET_MS, BOOT_VEIL_TIMEOUT_MS - (nowMs() - bootVeilStartedAt) - 20))
+            : SYNC_SCAN_BUDGET_MS;
+        discoverShadowRootsIn(document.documentElement, { deadline: nowMs() + Math.min(SYNC_SCAN_BUDGET_MS, veilBudget) });
+        scanRoot(document.documentElement, { deferPixelate: true, budgetMs: veilBudget });
     }
     if (!sitePaused) {
         applyRemembered();
     }
     takeObserverRecords();
-    liftBootVeil();
+    if (activeScanJobs.length === 0 || !autoEnabled || sitePaused)
+        liftBootVeil();
     lastBadgeKey = "";
     reportBadge(true);
 }
 async function init(rescan = false) {
+    let initFailed = false;
     try {
         if (!isExtensionContextValid()) {
             teardownInvalidatedContext();
@@ -4947,6 +5451,8 @@ async function init(rescan = false) {
             pendingClickBlurRoots.clear();
             activeScanJobs.length = 0;
             cancelWorkFrame();
+            clearAllPeekTimers();
+            shadowSweepWalker = null;
             readonlyScanNeeded = false;
             clickBlurPending = false;
             cancelRafPixelate();
@@ -4962,6 +5468,7 @@ async function init(rescan = false) {
             attachObserver(document);
         }
         if (!autoEnabled || sitePaused) {
+            stopShadowSweep();
             if (sitePaused) {
                 clearClickBlurredIn(document);
                 for (const root of observedRoots.keys()) {
@@ -4978,11 +5485,19 @@ async function init(rescan = false) {
         }
         else {
             if (document.documentElement) {
-                scanRoot(document.documentElement, { deferPixelate: true });
+                const veilBudget = !bootVeilLifted
+                    ? Math.min(INITIAL_VEIL_SCAN_BUDGET_MS, Math.max(SYNC_SCAN_BUDGET_MS, BOOT_VEIL_TIMEOUT_MS - (nowMs() - bootVeilStartedAt) - 20))
+                    : SYNC_SCAN_BUDGET_MS;
+                scanRoot(document.documentElement, { deferPixelate: true, budgetMs: veilBudget });
             }
             applyRemembered();
             takeObserverRecords();
-            liftBootVeil();
+            if (activeScanJobs.length === 0)
+                liftBootVeil();
+            if (patterns.length > 0)
+                startShadowSweep();
+            else
+                stopShadowSweep();
             reportBadge(true);
         }
         if (document.readyState === "loading" && !domContentLoadedBound) {
@@ -4995,8 +5510,13 @@ async function init(rescan = false) {
         }
         scheduleShadowCatchups();
     }
+    catch (err) {
+        initFailed = true;
+        throw err;
+    }
     finally {
-        liftBootVeil();
+        if (initFailed || activeScanJobs.length === 0 || !autoEnabled || sitePaused)
+            liftBootVeil();
     }
 }
 function onPageHide() {
@@ -5097,7 +5617,8 @@ function teardownInvalidatedContext() {
     cancelWorkFrame();
     liftBootVeil();
     cancelRafPixelate();
-    activePixelateSpans.clear();
+    stopShadowSweep();
+    clearAllPeekTimers();
     while (shadowCatchupTimers.length) {
         clearTimeout(shadowCatchupTimers.pop());
     }
@@ -5153,61 +5674,45 @@ function teardownInvalidatedContext() {
     catch {
         /* context already gone */
     }
-    togglePanic(false);
-    panicPreviousFocus = null;
-    restoreAttributesIn(document, { keepRevealed: false });
-    for (const el of Array.from(ownedAttrEls)) {
-        if (el.isConnected)
-            restoreAttributesIn(el.getRootNode?.() || el, { keepRevealed: false });
-        else
-            ownedAttrEls.delete(el);
-    }
-    for (const el of Array.from(ownedMaskSpans)) {
-        if (el.isConnected)
-            stripAutoMaskFromElement(el, false);
-        else
-            ownedMaskSpans.delete(el);
-    }
-    for (const el of Array.from(ownedReadonlyInputs)) {
-        unmaskReadonlyInput(el);
-        revealedMaskEls.delete(el);
-        revealedMeta.delete(el);
-    }
-    for (const el of Array.from(ownedClickBlurEls)) {
-        ownedClickBlurEls.delete(el);
+    // Fail-closed teardown: re-hide any temporarily peeked items, dismiss the
+    // blocking panic overlay so the user isn't trapped, clear in-memory
+    // originals for GC, and leave active DOM masks & CSS intact.
+    rehideAllRevealed();
+    if (panicOverlayEl) {
+        try { panicOverlayEl.hidePopover(); } catch (_) { }
         withInternalMutation(() => {
-            el.classList.remove(CLS_CLICKBLUR);
+            panicOverlayEl.remove();
         });
-        clearProtectedStyleProps(el, true);
-        revealedMaskEls.delete(el);
-        revealedMeta.delete(el);
-    }
-    for (const el of Array.from(ownedManualBlurEls)) {
-        ownedManualBlurEls.delete(el);
-        withInternalMutation(() => {
-            el.classList.remove(CLS_MANUALBLUR);
-        });
-        clearProtectedStyleProps(el, true);
-        revealedMaskEls.delete(el);
-        revealedMeta.delete(el);
-    }
-    if (leakveilStyleEl) {
-        try {
-            leakveilStyleEl.remove();
-        }
-        catch {
-            /* ignore */
-        }
-        leakveilStyleEl = null;
-    }
-    for (const st of injectedShadowStyles) {
-        try {
-            st.remove();
-        }
-        catch {
-            /* ignore */
+        panicOverlayEl = null;
+        const prevFocus = panicPreviousFocus;
+        panicPreviousFocus = null;
+        if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function" &&
+            !isOwnedProtected(prevFocus) && prevFocus !== document.body) {
+            try { prevFocus.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
         }
     }
+    else {
+        panicPreviousFocus = null;
+    }
+    clearFakeCache();
+    ownedMaskSpans.clear();
+    ownedSplitSpans.clear();
+    ownedReadonlyInputs.clear();
+    ownedOptionEls.clear();
+    ownedAttrEls.clear();
+    ownedClickBlurEls.clear();
+    ownedManualBlurEls.clear();
+    activePixelateSpans.clear();
     injectedShadowStyles.clear();
+    originalMaskText = new WeakMap();
+    maskGroups = new WeakMap();
+    revealedMeta = new WeakMap();
+    originalAttrValues = new WeakMap();
+    expectedAttrValues = new WeakMap();
+    expectedMaskText = new WeakMap();
+    savedInlineStyles = new WeakMap();
+    savedAriaHidden = new WeakMap();
+    originalOptionText = new WeakMap();
+    expectedOptionText = new WeakMap();
 }
 requestReinit(); // first load goes through the same serialized loop

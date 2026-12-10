@@ -7,24 +7,24 @@ Local-only privacy masking for screen recordings and live demos. A Manifest V3 b
 ## Install
 
 - **Microsoft Edge:** Install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/iondmpghdleapcgadgnnblpfijcbdmml).
-- **Google Chrome:** Chrome Web Store review for `v1.0.1` is pending. Requires Google Chrome or Microsoft Edge `>= 114`. Until published, install unpacked below.
+- **Google Chrome:** Chrome Web Store review for `v1.0.2` is pending. Requires Google Chrome or Microsoft Edge `>= 114`. Until published, install unpacked below.
 - **Manual (`Load unpacked`) — Edge or Chrome:**
   1. Download and extract a release package (or run `npm run package` and select `dist/store`).
   2. Open `edge://extensions` or `chrome://extensions`.
   3. Enable **Developer mode**.
   4. Click **Load unpacked** and select the folder containing `manifest.json`.
 
-## What v1.0.1 Does
+## What v1.0.2 Does
 
-- **Automatic secret & PII detection:** API keys and tokens for common cloud/developer services, JWTs, PEM blocks, emails, phones, IPv4/IPv6, Luhn-verified payment cards, Arabic-Indic/Persian digits, Arabic bidi/ZWSP/NFD normalization, and custom word lists.
-- **DOM, attribute & frame coverage:** Runs at `document_start` with manifest-injected `content.css`, a fail-open `250 ms` boot veil, and synchronous pre-paint mutation masking (`12 ms` per-pass budget with `16 ms` overflow deferral) across all `http(s)` frames (`all_frames: true`, `match_about_blank: true`), scans open `ShadowRoot` hosts (including late-attached shadow roots), handles split-element matches across adjacent inline tags, redacts sensitive HTML attributes (`title`, `alt`, `placeholder`, `aria-label`, `mailto:`), and visually masks `<input readonly>` / `<input disabled>` / `<textarea>` values without mutating `.value`.
-- **Interactive controls & Panic overlay:** `Alt+Click` (`Option+Click` on macOS) peek/re-blur on masked items (`Escape` or Panic activation/dismissal automatically re-hides peeked items), Click-to-blur selector picker (persisted per origin) and right-click context-menu blur/unblur (current page load only), per-site pause and override reset, multi-profile Settings management (`options.html`), live aggregated per-tab badge (`#0f766e` / `OFF`), and an accessible top-layer `popover="manual"` all-frame Panic overlay (`Ctrl+Shift+X` / `Command+Shift+X`) with `Tab` focus trap covering modal `<dialog>` elements.
+- **Automatic secret & PII detection:** API keys and tokens for common cloud/developer services, JWTs, PEM blocks, emails (including Unicode NFC/NFD local parts and soft-hyphen `U+00AD` stripping), phones, IPv4/IPv6, Luhn-verified payment cards (including 13-digit grouped Visa), Arabic-Indic/Persian digits, Arabic bidi/ZWSP/NFD normalization with directional isolate boundaries, and custom word lists.
+- **DOM, attribute & frame coverage:** Runs at `document_start` with manifest-injected `content.css`, a fail-open `250 ms` boot veil (held until initial scan completion or `250 ms`), macrotask chunk continuation (`18 ms` via `MessageChannel`) across all `http(s)` frames (`all_frames: true`, `match_about_blank: true`), scans open `ShadowRoot` hosts (with a lightweight `1.5 s` late-attachment sweep), handles split-element matches across adjacent inline tags, redacts sensitive HTML attributes (`title`, `alt`, `placeholder`, `aria-label`, `mailto:`) and `<select>`/`<option>` labels without breaking `.value`, hides masked `readonly`/`disabled` `<input>`/`<textarea>` controls visually and from accessibility trees (`aria-hidden="true"`), trips a `5 s` cooldown if a page `MutationObserver` fights re-masking (`>5` times/s), and fails closed on context invalidation (leaving active masks intact).
+- **Interactive controls & Panic overlay:** `Alt+Click` (`Option+Click` on macOS) peek/re-blur on masked items (`10 s` auto-timeout, click-away re-hide, and `Escape` or Panic activation/dismissal automatically re-hide peeked items), Click-to-blur selector picker (persisted per origin) and right-click context-menu blur/unblur (current page load only), per-site pause and override reset, multi-profile Settings management (`options.html`), live aggregated per-tab badge (`#0f766e` / `OFF`), and an accessible top-layer `popover="manual"` all-frame Panic overlay (`Ctrl+Shift+X` / `Command+Shift+X`) with `Tab` focus trap covering modal `<dialog>` elements.
 
 ## Masking Modes
 
-The default mode in `v1.0.1` is **`Solid cover`** (`solid`), and **all four modes replace matched DOM text nodes** so original secrets never remain in `document.body.textContent` (`Ctrl+F`, clipboard copy, PDF export, or accessibility trees). Originals are kept strictly in extension-isolated tab memory (`WeakMap`) for `Alt+Click` reveal and mode switching.
+The default mode in `v1.0.2` is **`Solid cover`** (`solid`), and **all four modes replace matched DOM text nodes** so original secrets never remain in `document.body.textContent` (`Ctrl+F`, clipboard copy, PDF export, or accessibility trees). Originals are kept strictly in extension-isolated tab memory (`WeakMap`) for `Alt+Click` reveal and mode switching.
 
-| Mode | DOM Text | Visual Behavior (`v1.0.1`) |
+| Mode | DOM Text | Visual Behavior (`v1.0.2`) |
 | --- | --- | --- |
 | **Solid cover** (`solid`) *(default)* | Replaced with `•` placeholders | Strongest cover: opaque CSS surface defeating `-webkit-text-fill-color`, `forced-colors`, and drag-selection (`user-select: none`) with neutralized DOM text. |
 | **Blur (visual)** (`blur`) | Replaced with `x` placeholders | CSS `blur()` filter over matched content with neutralized DOM text. |
@@ -52,12 +52,15 @@ LeakVeil Web requests **zero** `tabs` permissions and **zero** `host_permissions
    ```sh
    npm run package
    ```
-   Builds the allowlisted 13-file `dist/store/` folder and deterministic `dist/LeakVeil-Web-v1.0.1-store.zip` (`79,321` bytes on Node.js `v26.13.1`, SHA-256 `E5B7C8B06278555F6FC8EA1F7C617E9DC1C3BEAF06B16741A8CBA558DADADAAA`). Verify the SHA-256 hash (`Get-FileHash -Algorithm SHA256 dist/LeakVeil-Web-v1.0.1-store.zip` on Windows or `sha256sum dist/LeakVeil-Web-v1.0.1-store.zip` on Linux/macOS) against the release hash using the same Node.js version, or compare the 13 extracted files byte-for-byte (see [`SECURITY.md`](SECURITY.md)).
+   Builds the allowlisted 13-file `dist/store/` folder and deterministic `dist/LeakVeil-Web-v1.0.2-store.zip` (`82,739` bytes on Node.js `v26.13.1`, SHA-256 `BC2395271AB1B063E8784A37F5D09FA52A2B088AD3469F1217A955F701E92B35`). Verify the SHA-256 hash (`Get-FileHash -Algorithm SHA256 dist/LeakVeil-Web-v1.0.2-store.zip` on Windows or `sha256sum dist/LeakVeil-Web-v1.0.2-store.zip` on Linux/macOS) against the release hash using the same Node.js version, or compare the 13 extracted files byte-for-byte (see [`SECURITY.md`](SECURITY.md)).
 
 ## Known Limitations
 
 - Editable `<input>`, `<textarea>`, and `contenteditable` editors (e.g., Gmail compose, Notion, Slack) are intentionally skipped to avoid breaking typing and cursor state.
-- `readonly` and `disabled` `<input>`/`<textarea>` elements are visually masked via CSS without mutating `.value` so page copy buttons keep working.
+- `readonly` and `disabled` `<input>`/`<textarea>` elements are visually masked via CSS and hidden from accessibility trees (`aria-hidden="true"`, blurred if focused) without mutating `.value` so page copy buttons keep working.
+- `data-*` attributes are left untouched; secrets rendered via CSS `content: attr(data-*)` pseudo-elements are not masked.
+- Secrets split across separate block-level elements (e.g., adjacent `<p>` or `display: block` elements) are not merged or masked (split matches across adjacent inline tags are supported).
+- Homoglyph lookalike domains using non-ASCII scripts remain out of scope.
 - Closed Shadow DOM (`mode: "closed"`), `<canvas>` text, images, and custom SVG graphics cannot be masked.
 - The browser tab's own `<title>` in browser chrome is not masked.
 - Browser-restricted pages (`edge://`, `chrome://`, Microsoft Edge Add-ons, Chrome Web Store, and top-level `about:` pages) cannot be scripted.
@@ -84,7 +87,7 @@ node tests/options.test.mjs       # options page: rules, paused sites, clickblur
 node tests/popup.test.mjs         # popup: enable/profile/mode persistence, pick routing (needs jsdom)
 ```
 
-`npm test` runs all seven test suites. `npm run package` outputs `dist/store/` (13 allowlisted files including `LICENSE` and `NOTICE.txt`) and `dist/LeakVeil-Web-v1.0.1-store.zip`.
+`npm test` runs all seven test suites. `npm run package` outputs `dist/store/` (13 allowlisted files including `LICENSE` and `NOTICE.txt`) and `dist/LeakVeil-Web-v1.0.2-store.zip`.
 
 ## Documentation & License
 

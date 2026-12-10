@@ -1,4 +1,4 @@
-LeakVeil Web v1.0.1
+LeakVeil Web v1.0.2
 Copyright (C) 2026 LeakVeil contributors
 Licensed under the GNU General Public License v3.0 only (GPL-3.0-only).
 See LICENSE included in this package for the full license text.

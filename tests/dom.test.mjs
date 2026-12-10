@@ -1767,39 +1767,55 @@ async function main() {
         pg.dom.window.close();
     }
 
-    // 45. Batch 1: zombie context teardown after extension update/reload
+    // 45. v1.0.2 fail-closed zombie teardown after extension update/reload
     {
         let domErrors = 0;
-        const pg = makePage(`<p id="zp">user@example.com</p><div id="zcb">cb</div>`, {
-            storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#zcb"] } },
-            setupWindow: (win) => {
-                win.addEventListener("error", () => { domErrors++; });
+        const pg = makePage(
+            `<p id="zp">user@example.com</p>` +
+            `<div id="zcb" title="call +201143820722 now">cb</div>` +
+            `<input id="zro" readonly value="ro@example.com" />` +
+            `<select id="zsel"><option id="zopt" selected>opt@example.com</option></select>`,
+            {
+                storage: { [CLICKBLUR_KEY]: { "https://example.test": ["#zcb"] } },
+                setupWindow: (win) => {
+                    win.addEventListener("error", () => { domErrors++; });
+                },
             },
-        });
+        );
         await sleep(80);
         const d = pg.window.document;
+        const cls = getSessionClasses(d);
         send(pg, { type: "leakveil:panic", state: true });
-        check("zombie setup: masked, clickblurred, styled, and panic active",
-            findMaskSpans(d).length === 1 && !!findPanicOverlay(d) && !!getInjectedStyle(d));
+        check("zombie setup: masked, clickblurred, styled, input hidden, option redacted, and panic active",
+            findMaskSpans(d).length === 1 &&
+            !!findPanicOverlay(d) &&
+            !!getInjectedStyle(d) &&
+            d.getElementById("zro").getAttribute("aria-hidden") === "true" &&
+            !d.getElementById("zopt").textContent.includes("opt@example.com"));
         // Simulate extension reload/update invalidating chrome.runtime.id
         pg.window.chrome.runtime.id = undefined;
         const mut = d.createElement("p");
         mut.textContent = "after@example.com";
         d.body.appendChild(mut);
         await sleep(80);
-        check("zombie teardown: masks restored, panic & styles removed, 0 uncaught errors",
+        check("zombie fail-closed teardown: 0 secrets restored, masks/styles/aria-hidden kept, panic dismissed, 0 errors",
             domErrors === 0 &&
-            findMaskSpans(d).length === 0 &&
-            d.getElementById("zp").textContent === "user@example.com" &&
+            findMaskSpans(d).length === 1 &&
+            !d.getElementById("zp").textContent.includes("user@example.com") &&
+            !d.getElementById("zcb").getAttribute("title").includes("201143820722") &&
+            d.getElementById("zcb").classList.contains(cls.clickblur) &&
+            d.getElementById("zro").classList.contains(cls.mask) &&
+            d.getElementById("zro").getAttribute("aria-hidden") === "true" &&
+            !d.getElementById("zopt").textContent.includes("opt@example.com") &&
             !findPanicOverlay(d) &&
-            !getInjectedStyle(d));
-        // Subsequent DOM mutation does not re-mask or throw
+            !!getInjectedStyle(d));
+        // Subsequent DOM mutation does not re-mask or throw (observers disconnected)
         const mut2 = d.createElement("p");
         mut2.textContent = "later@example.com";
         d.body.appendChild(mut2);
         await sleep(40);
         check("zombie teardown: observers disconnected (new secrets unmasked, 0 errors)",
-            domErrors === 0 && findMaskSpans(d).length === 0);
+            domErrors === 0 && findMaskSpans(d).length === 1);
         pg.dom.window.close();
     }
 
@@ -2284,6 +2300,275 @@ async function main() {
         send(pg, { type: "leakveil:panic", state: false });
         check("panic dismiss: restores focus to underlying #behindA button",
             !findPanicOverlay(d) && d.activeElement === btnA);
+        pg.dom.window.close();
+    }
+
+    // 58. v1.0.2: readonly/disabled input aria-hidden AXTree protection + focus blur
+    {
+        const pg = makePage(
+            `<input id="roA" readonly value="ro@example.com" />` +
+            `<input id="roPrev" readonly aria-hidden="false" value="prev@example.com" />` +
+            `<input id="disA" disabled value="${FAKE_STRIPE_KEY}" />` +
+            `<textarea id="taA" readonly>ta@example.com</textarea>`,
+            {
+                setupWindow: (win) => {
+                    win.document.getElementById("roA")?.focus();
+                },
+            },
+        );
+        await sleep(100);
+        const d = pg.window.document;
+        const roA = d.getElementById("roA");
+        const roPrev = d.getElementById("roPrev");
+        const disA = d.getElementById("disA");
+        const taA = d.getElementById("taA");
+        check("N1 a11y: readonly/disabled inputs & textarea get aria-hidden='true' while .value stays intact",
+            roA.getAttribute("aria-hidden") === "true" && roA.value === "ro@example.com" &&
+            roPrev.getAttribute("aria-hidden") === "true" &&
+            disA.getAttribute("aria-hidden") === "true" && disA.value === FAKE_STRIPE_KEY &&
+            taA.getAttribute("aria-hidden") === "true" && taA.value === "ta@example.com" &&
+            d.activeElement !== roA);
+
+        // Tampering aria-hidden gets re-asserted
+        roA.removeAttribute("aria-hidden");
+        await sleep(50);
+        check("N1 a11y: removing aria-hidden on masked input is re-asserted",
+            roA.getAttribute("aria-hidden") === "true");
+
+        // Alt+Click peek restores prior aria-hidden; Esc re-applies aria-hidden='true'
+        roPrev.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("N1 a11y: Alt+Click peek restores prior aria-hidden='false'",
+            roPrev.getAttribute("aria-hidden") === "false");
+        d.dispatchEvent(trusted(new pg.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+        await sleep(30);
+        check("N1 a11y: Escape re-applies aria-hidden='true'",
+            roPrev.getAttribute("aria-hidden") === "true");
+
+        // Disabling restores prior aria-hidden cleanly
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("N1 a11y: disable removes added aria-hidden and restores prior aria-hidden='false'",
+            !roA.hasAttribute("aria-hidden") &&
+            roPrev.getAttribute("aria-hidden") === "false" &&
+            !disA.hasAttribute("aria-hidden") &&
+            !taA.hasAttribute("aria-hidden"));
+        pg.dom.window.close();
+    }
+
+    // 59. v1.0.2: MutationObserver fight circuit-breaker (>5 re-masks in 1s -> 5s cooldown)
+    {
+        const pg = makePage(`<p id="fightP">fight@example.com</p>`);
+        await sleep(80);
+        const d = pg.window.document;
+        const p = d.getElementById("fightP");
+        let restores = 0;
+        const pageMo = new pg.window.MutationObserver(() => {
+            if (p.textContent !== "fight@example.com") {
+                restores++;
+                p.textContent = "fight@example.com";
+            }
+        });
+        pageMo.observe(p, { childList: true, subtree: true, characterData: true });
+        p.textContent = "fight@example.com";
+        await sleep(120);
+        pageMo.disconnect();
+        check("MO circuit-breaker: trips cooldown after <= 6 fights instead of looping endlessly",
+            restores >= 5 && restores <= 8);
+        pg.dom.window.close();
+    }
+
+    // 60. v1.0.2: bootVeil holds while multi-chunk scan is in progress and lifts fail-open at 250ms
+    {
+        const manyP = Array.from({ length: 60 }, (_, i) => `<p>b${i}@example.com</p>`).join("");
+        let nowTick = 0;
+        const pg = makePage(manyP, {
+            setupWindow: (win) => {
+                win.performance.now = () => nowTick;
+                const origCTW = win.document.createTreeWalker.bind(win.document);
+                win.document.createTreeWalker = (...args) => {
+                    const tw = origCTW(...args);
+                    let steps = 0;
+                    const origNext = tw.nextNode.bind(tw);
+                    tw.nextNode = () => {
+                        steps++;
+                        if (steps > 40) nowTick += 5;
+                        return origNext();
+                    };
+                    return tw;
+                };
+            },
+        });
+        const d = pg.window.document;
+        check("bootVeil hold: active immediately at document_start",
+            d.documentElement.style.getPropertyValue("opacity") === "0");
+        await sleep(320);
+        check("bootVeil hold: lifts cleanly by 250ms watchdog / scan completion and masks all 60 secrets",
+            d.documentElement.style.getPropertyValue("opacity") === "" &&
+            findMaskSpans(d).length === 60 &&
+            !d.body.textContent.includes("@example.com"));
+        pg.dom.window.close();
+    }
+
+    // 61. v1.0.2: fast 1500ms late attachShadow sweep & clean interval stop on pause/disable
+    {
+        const intervals = [];
+        const cleared = [];
+        let nextIntId = 100;
+        const pg = makePage(`<div id="late1500"></div>`, {
+            setupWindow: (win) => {
+                Object.defineProperty(win.document, "hidden", { value: false, configurable: true });
+                win.setInterval = (fn, ms) => {
+                    const id = ++nextIntId;
+                    intervals.push({ id, fn, ms });
+                    return id;
+                };
+                win.clearInterval = (id) => { cleared.push(id); };
+            },
+        });
+        await sleep(80);
+        const sweep1500 = intervals.find((x) => x.ms === 1500);
+        check("shadow sweep: 1500ms sweep registered while enabled", !!sweep1500);
+        const sr = pg.window.document.getElementById("late1500").attachShadow({ mode: "open" });
+        const sp = pg.window.document.createElement("p");
+        sp.textContent = "late1500@example.com";
+        sr.appendChild(sp);
+        sweep1500.fn();
+        await sleep(40);
+        check("shadow sweep: 1500ms sweep discovers, styles, and masks late ShadowRoot",
+            !!getInjectedStyle(sr) &&
+            findMaskSpans(sr, pg.window.document).length === 1 &&
+            !sr.textContent.includes("late1500@example.com"));
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("shadow sweep: 1500ms interval cleared when disabled",
+            cleared.includes(sweep1500.id));
+        pg.dom.window.close();
+    }
+
+    // 62. v1.0.2: <select>/<option> redaction preserves .value across solid/blur/fake and restores on disable
+    {
+        const pg = makePage(
+            `<select id="sNoVal"><option id="oNoVal" selected>sel@example.com</option><option id="oPlain">Normal label</option></select>` +
+            `<select id="sWithVal"><option id="oWithVal" value="id-42" selected>Call +44 7700 900123</option></select>`,
+            { settings: settingsOf(profile({ mode: "solid" })) },
+        );
+        await sleep(80);
+        const d = pg.window.document;
+        const oNoVal = d.getElementById("oNoVal");
+        const oWithVal = d.getElementById("oWithVal");
+        check("select/option solid: redacts secret option text, preserves select.value & plain option",
+            !oNoVal.textContent.includes("sel@example.com") &&
+            /^•+$/.test(oNoVal.textContent) &&
+            d.getElementById("sNoVal").value === "sel@example.com" &&
+            d.getElementById("oPlain").textContent === "Normal label" &&
+            oWithVal.textContent.startsWith("Call •") &&
+            !oWithVal.textContent.includes("7700") &&
+            d.getElementById("sWithVal").value === "id-42");
+
+        await changeSettings(pg, settingsOf(profile({ mode: "blur" })));
+        check("select/option blur: replaces matched option text with x placeholders",
+            /^x+$/.test(oNoVal.textContent) && !oNoVal.textContent.includes("sel@example.com"));
+
+        await changeSettings(pg, settingsOf(profile({ mode: "fake" })));
+        check("select/option fake: replaces matched option text with fake placeholder & preserves .value",
+            /^user\d+@example\.com$/.test(oNoVal.textContent) &&
+            d.getElementById("sNoVal").value === "sel@example.com" &&
+            oWithVal.textContent.includes("+1 555"));
+
+        await changeSettings(pg, settingsOf(profile({ enabled: false })));
+        check("select/option disable: restores original text and removes extension-added value attr",
+            oNoVal.textContent === "sel@example.com" &&
+            !oNoVal.hasAttribute("value") &&
+            oWithVal.textContent === "Call +44 7700 900123" &&
+            oWithVal.getAttribute("value") === "id-42");
+        pg.dom.window.close();
+    }
+
+    // 63. v1.0.2: Unicode DOM masking (soft hyphen, NFC/NFD local parts, bidi isolates)
+    {
+        const pg = makePage(
+            `<p id="uSoft">john.doe@exam\u00ADple.com</p>` +
+            `<p id="uNfc">j\u00F6hn@example.com</p>` +
+            `<p id="uNfd1">jo\u0308hn@example.com</p>` +
+            `<p id="uNfd2">joh\u0308n@example.com</p>` +
+            `<p id="uBidi">x\u2066john.doe@example.com\u2069y</p>`,
+        );
+        await sleep(80);
+        const d = pg.window.document;
+        check("Unicode DOM: soft hyphen, NFC, and NFD emails fully masked with 0 prefix leak",
+            findMaskSpans(d.getElementById("uSoft"), d).length === 1 &&
+            !/[a-z@]/i.test(d.getElementById("uSoft").textContent) &&
+            findMaskSpans(d.getElementById("uNfc"), d).length === 1 &&
+            !/j|ö|@/i.test(d.getElementById("uNfc").textContent) &&
+            findMaskSpans(d.getElementById("uNfd1"), d).length === 1 &&
+            !/j|o|@/i.test(d.getElementById("uNfd1").textContent) &&
+            findMaskSpans(d.getElementById("uNfd2"), d).length === 1 &&
+            !/j|o|h|@/i.test(d.getElementById("uNfd2").textContent));
+        check("Unicode DOM: bidi isolates leave surrounding x and y unmasked outside 20-dot span",
+            d.getElementById("uBidi").textContent === `x\u2066${"•".repeat(20)}\u2069y` &&
+            findMaskSpans(d.getElementById("uBidi"), d).length === 1);
+        pg.dom.window.close();
+    }
+
+    // 64. v1.0.2: Alt+Click peek 10s auto-timeout & click-away re-hide
+    {
+        const timeouts = [];
+        const clearedTids = [];
+        let nextTid = 5000;
+        const pg = makePage(`<p id="pkTarget">peek10@example.com</p><button id="outsideBtn" type="button">Out</button>`, {
+            setupWindow: (win) => {
+                const origST = win.setTimeout;
+                const origCT = win.clearTimeout;
+                win.setTimeout = (fn, ms, ...args) => {
+                    if (ms === 10000) {
+                        const id = ++nextTid;
+                        timeouts.push({ id, fn, ms });
+                        return id;
+                    }
+                    return origST(fn, ms, ...args);
+                };
+                win.clearTimeout = (id) => {
+                    if (id >= 5000) clearedTids.push(id);
+                    return origCT(id);
+                };
+            },
+        });
+        await sleep(80);
+        const d = pg.window.document;
+        const cls = getSessionClasses(d);
+        const sp = findMaskSpans(d.getElementById("pkTarget"), d)[0];
+        const outBtn = d.getElementById("outsideBtn");
+
+        // Peek -> click inside revealed span stays revealed -> click outside re-hides & clears timer
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("peek click-away setup: revealed & 10s timer scheduled",
+            !sp.classList.contains(cls.mask) && sp.textContent === "peek10@example.com" && timeouts.length === 1);
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: false })));
+        check("peek click-inside: normal click inside revealed span keeps it revealed",
+            !sp.classList.contains(cls.mask) && sp.textContent === "peek10@example.com");
+        outBtn.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: false })));
+        check("peek click-away: clicking outside re-hides peeked span and clears 10s timer",
+            sp.classList.contains(cls.mask) && !sp.textContent.includes("peek10@example.com") && clearedTids.includes(timeouts[0].id));
+
+        // Re-peek and trigger 10s timeout callback directly -> auto-re-hides
+        sp.dispatchEvent(trusted(new pg.window.MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })));
+        check("peek 10s timeout setup: revealed & 2nd 10s timer scheduled",
+            !sp.classList.contains(cls.mask) && timeouts.length === 2);
+        timeouts[1].fn();
+        check("peek 10s timeout: auto-re-hides revealed span",
+            sp.classList.contains(cls.mask) && !sp.textContent.includes("peek10@example.com"));
+        pg.dom.window.close();
+    }
+
+    // 65. v1.0.2: countLiveMasks avoids double-counting attribute + inner text mask on same element
+    {
+        const pg = makePage(
+            `<p id="bothP" title="a@b.com">a@b.com</p>` +
+            `<a id="bothA" href="mailto:c@d.com" title="c@d.com">c@d.com</a>` +
+            `<img id="attrOnly" alt="e@f.com" />`,
+        );
+        await sleep(80);
+        const st = send(pg, { type: "leakveil:getState" });
+        check("countLiveMasks: 2 combined text+attr elements + 1 attr-only element = 3 (no double-count)",
+            st?.masked === 3);
         pg.dom.window.close();
     }
 
